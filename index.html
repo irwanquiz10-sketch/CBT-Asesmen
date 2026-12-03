@@ -321,6 +321,25 @@
       // =========================================================================
       // 1. DEFAULT SEED DATA
       // =========================================================================
+      const DEFAULT_SUBJECTS = [
+        'Umum / AKM',
+        'Matematika',
+        'Bahasa Indonesia',
+        'Bahasa Inggris',
+        'Fisika',
+        'Kimia',
+        'Biologi',
+        'IPA Terpadu',
+        'Ekonomi',
+        'Sosiologi',
+        'Geografi',
+        'Sejarah',
+        'IPS Terpadu',
+        'Informatika',
+        'PPKn',
+        'Pendidikan Agama'
+      ];
+
       function createSeedData() {
         return {
           settings: {
@@ -338,7 +357,8 @@
             siteTitle: 'CBT Adaptif AKM & HOTS — Platform Asesmen Digital Sekolah',
             siteIcon: '',
             faviconUrl: '',
-            showDemoLogin: false
+            showDemoLogin: false,
+            subjects: [...DEFAULT_SUBJECTS]
           },
           users: [
             {
@@ -463,6 +483,7 @@
             {
               id: 'pkg_akm',
               title: 'Asesmen Kompetensi Minimum (AKM) Literasi & Numerasi',
+              subject: 'Umum / AKM',
               category: 'Umum / AKM',
               duration: 40,
               description: 'Mengukur penalaran literasi membaca teks informasi/sastra dan numerasi terapan berbasis konteks kehidupan sehari-hari.',
@@ -476,6 +497,7 @@
             {
               id: 'pkg_saintek',
               title: 'Ujian Peminatan Saintek',
+              subject: 'IPA Terpadu',
               category: 'Saintek',
               duration: 45,
               description: 'Evaluasi penguasaan konsep HOTS Fisika, Biologi, Kimia, dan Matematika Peminatan IPA.',
@@ -489,6 +511,7 @@
             {
               id: 'pkg_soshum',
               title: 'Ujian Peminatan Soshum',
+              subject: 'IPS Terpadu',
               category: 'Soshum',
               duration: 45,
               description: 'Asesmen penalaran Ekonomi, Sosiologi, Geografi, dan Sejarah Indonesia berbasis studi kasus.',
@@ -502,6 +525,7 @@
             {
               id: 'pkg_remedial',
               title: 'Program Penguatan & Remedial Konsep Dasar',
+              subject: 'Matematika',
               category: 'Remedial',
               duration: 40,
               description: 'Paket penguatan esensial numerasi dasar, literasi paragraf, logika himpunan, dan manajemen finansial.',
@@ -836,12 +860,14 @@
         studentClassFilter: 'ALL',
         studentSelectedIds: [],
         bankLaunchFilter: 'READY',
+        bankSubjectFilter: 'ALL',
         bankPkgSelectedIds: [],
         bankPackageFilter: 'ALL',
         bankSelectedIds: [],
         monitoringSearch: '',
         monitoringClassFilter: 'ALL',
         rekapPackageFilter: 'ALL',
+        rekapSubjectFilter: 'ALL',
         rekapClassFilter: 'ALL',
         rekapSearch: '',
         rekapSelectedIds: [],
@@ -949,6 +975,9 @@
         return false;
       }
 
+      const PUBLISHED_SNAPSHOT_TS_KEY = 'cbt_published_snapshot_ts_v1';
+      let memoryStandaloneFallback = null;
+
       function loadStandaloneDb() {
         const seed = createSeedData();
         let parsed = null;
@@ -956,8 +985,11 @@
           const raw = localStorage.getItem(STORAGE_KEY);
           if (raw) parsed = normalizeLocalSeedCompatibility(JSON.parse(raw));
         } catch (e) {}
+        if ((!parsed || typeof parsed !== 'object') && memoryStandaloneFallback) {
+          parsed = memoryStandaloneFallback;
+        }
         if (!parsed || typeof parsed !== 'object') {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+          saveStandaloneDb(seed);
           return seed;
         }
         const merged = {
@@ -977,7 +1009,129 @@
       }
 
       function saveStandaloneDb(dbObj) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(dbObj));
+        memoryStandaloneFallback = dbObj;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(dbObj));
+        } catch (e) {
+          console.warn('Penyimpanan lokal penuh atau dibatasi, menggunakan penyimpanan sesi memori:', e);
+        }
+      }
+
+      async function hydrateStandaloneFromPublishedSnapshot() {
+        let embeddedSnap = null;
+        try {
+          const el = document.getElementById('cbt-embedded-snapshot');
+          if (el && el.textContent && el.textContent.trim()) {
+            const parsed = JSON.parse(el.textContent.trim());
+            if (parsed && parsed.settings && Array.isArray(parsed.users) && Array.isArray(parsed.packages)) {
+              embeddedSnap = parsed;
+            }
+          }
+        } catch (e) {}
+
+        let fetchedSnap = null;
+        if (!getRemoteApiBase() && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+          const candidates = [];
+          try {
+            candidates.push(new URL('cbt-published-snapshot.json', window.location.href).href);
+            candidates.push(new URL('public/cbt-published-snapshot.json', window.location.href).href);
+          } catch (e) {}
+          for (const snapUrl of candidates) {
+            try {
+              const res = await fetch(snapUrl, { method: 'GET', cache: 'no-store' });
+              if (!res.ok) continue;
+              const txt = await res.text();
+              if (!txt || /^<!doctype|^<html/i.test(txt.trim())) continue;
+              const parsed = JSON.parse(txt);
+              if (parsed && parsed.settings && Array.isArray(parsed.users) && Array.isArray(parsed.packages)) {
+                fetchedSnap = parsed;
+                break;
+              }
+            } catch (e) {}
+          }
+        }
+
+        let pubSnap = embeddedSnap || fetchedSnap;
+        if (embeddedSnap && fetchedSnap) {
+          const tEmb = Date.parse(embeddedSnap.exportedAt || '') || 0;
+          const tFetch = Date.parse(fetchedSnap.exportedAt || '') || 0;
+          pubSnap = tFetch >= tEmb ? fetchedSnap : embeddedSnap;
+        }
+        if (!pubSnap) {
+          state = loadStandaloneDb();
+          applyBrandingAndFavicon();
+          return;
+        }
+
+        const snapTs = String(pubSnap.exportedAt || 'embedded');
+        let hasExistingLocal = false;
+        let lastAppliedTs = '';
+        try {
+          hasExistingLocal = Boolean(localStorage.getItem(STORAGE_KEY));
+          lastAppliedTs = String(localStorage.getItem(PUBLISHED_SNAPSHOT_TS_KEY) || '');
+        } catch (e) {}
+
+        if (!hasExistingLocal || (snapTs && snapTs !== lastAppliedTs)) {
+          const seed = createSeedData();
+          const currentLocal = hasExistingLocal ? loadStandaloneDb() : seed;
+          const prevUsersById = new Map((currentLocal.users || []).map(u => [u.id, u]));
+          const prevAdm = prevUsersById.get('adm_1');
+
+          const nextUsers = (pubSnap.users || []).map(u => {
+            const copy = Object.assign({}, u);
+            const prev = prevUsersById.get(u.id);
+            if (u.id === 'adm_1' && prevAdm && prevAdm.passwordHash) {
+              copy.passwordHash = prevAdm.passwordHash;
+              copy.password = '••••••';
+            } else if (prev && prev.passwordHash) {
+              copy.passwordHash = prev.passwordHash;
+            }
+            return copy;
+          });
+
+          const resMap = new Map();
+          (pubSnap.results || []).forEach(r => {
+            if (r && r.id) resMap.set(`${r.studentId || ''}::${r.packageId || ''}`, r);
+          });
+          (currentLocal.results || []).forEach(r => {
+            if (!r || !r.id) return;
+            const k = `${r.studentId || ''}::${r.packageId || ''}`;
+            const prev = resMap.get(k);
+            if (!prev || new Date(r.submittedAt || 0) >= new Date(prev.submittedAt || 0)) {
+              resMap.set(k, r);
+            }
+          });
+
+          const sessMap = new Map();
+          (pubSnap.sessions || []).forEach(s => {
+            if (s && s.id) sessMap.set(`${s.studentId || ''}::${s.packageId || ''}`, s);
+          });
+          (currentLocal.sessions || []).forEach(s => {
+            if (!s || !s.id) return;
+            const k = `${s.studentId || ''}::${s.packageId || ''}`;
+            const prev = sessMap.get(k);
+            if (!prev || new Date(s.updatedAt || 0) >= new Date(prev.updatedAt || 0)) {
+              sessMap.set(k, s);
+            }
+          });
+
+          const nextDb = {
+            settings: Object.assign({}, seed.settings, pubSnap.settings || {}),
+            users: nextUsers,
+            packages: Array.isArray(pubSnap.packages) ? pubSnap.packages : [],
+            questions: Array.isArray(pubSnap.questions) ? pubSnap.questions : [],
+            sessions: Array.from(sessMap.values()),
+            results: Array.from(resMap.values()),
+            broadcasts: Array.isArray(pubSnap.broadcasts) ? pubSnap.broadcasts : []
+          };
+          saveStandaloneDb(nextDb);
+          try {
+            localStorage.setItem(PUBLISHED_SNAPSHOT_TS_KEY, snapTs);
+          } catch (e) {}
+        }
+
+        state = loadStandaloneDb();
+        applyBrandingAndFavicon();
       }
 
       function sanitizeLocalUser(u) {
@@ -1128,7 +1282,8 @@
               siteTitle: s.siteTitle,
               siteIcon: s.siteIcon,
               faviconUrl: s.faviconUrl,
-              showDemoLogin
+              showDemoLogin,
+              subjects: Array.isArray(s.subjects) ? s.subjects : [...DEFAULT_SUBJECTS]
             },
             adminSetupRequired,
             demoStudents
@@ -1267,12 +1422,19 @@
               if (prev && prev.passwordHash) copy.passwordHash = prev.passwordHash;
               copy.password = '••••••';
             } else if (explicitPw) {
-              copy.passwordHash = await hashLocalPassword(explicitPw);
-              if (copy.role === 'student') {
-                copy.pin = String(copy.pin || explicitPw);
-                copy.password = copy.pin;
+              if (copy.role === 'student' && copy.nisn && explicitPw === copy.nisn && !(prev && prev.passwordHash)) {
+                copy.pin = copy.nisn;
+                copy.password = copy.nisn;
+                copy.passwordIsNisn = true;
               } else {
-                copy.password = '••••••';
+                copy.passwordHash = await hashLocalPassword(explicitPw);
+                if (copy.role === 'student') {
+                  copy.pin = String(copy.pin || explicitPw);
+                  copy.password = copy.pin;
+                  copy.passwordIsNisn = Boolean(copy.nisn && explicitPw === copy.nisn);
+                } else {
+                  copy.password = '••••••';
+                }
               }
             }
             delete copy.newPassword;
@@ -1359,6 +1521,19 @@
           };
         }
 
+        if (path === '/api/admin/sync/publish-repo' && method === 'POST') {
+          requireLocalAdmin();
+          saveStandaloneDb(dbObj);
+          const syncStatus = buildLocalSyncStatus(dbObj);
+          return {
+            ok: true,
+            mode: 'standalone',
+            exportedAt: new Date().toISOString(),
+            summary: syncStatus.summary,
+            syncStatus
+          };
+        }
+
         if (path === '/api/admin/sync/import' && method === 'POST') {
           const me = requireLocalAdmin();
           const snap = body.snapshot || body;
@@ -1385,7 +1560,7 @@
           } else {
             const prevAdm = dbObj.users.find(u => u.id === 'adm_1');
             const prevUsersById = new Map(dbObj.users.map(u => [u.id, u]));
-            if (snap.settings) dbObj.settings = Object.assign({}, dbObj.settings, snap.settings);
+            if (snap.settings) dbObj.settings = Object.assign({}, createSeedData().settings, dbObj.settings, snap.settings);
             if (Array.isArray(snap.users)) {
               dbObj.users = snap.users.map(u => {
                 const copy = Object.assign({}, u);
@@ -1520,6 +1695,7 @@
               return {
                 id: pkg.id,
                 title: pkg.title,
+                subject: pkg.subject || '',
                 category: pkg.category,
                 duration: pkg.timerMode === 'schedule' ? getPackageWindowMinutes(pkg) : pkg.duration,
                 timerMode: pkg.timerMode === 'schedule' ? 'schedule' : 'duration',
@@ -2211,6 +2387,41 @@
           if (Array.isArray(p.targetClasses)) p.targetClasses.forEach(c => { if (String(c || '').trim()) set.add(String(c).trim()); });
         });
         return Array.from(set).sort((a, b) => a.localeCompare(b));
+      }
+
+      function ensureSubjectsList() {
+        if (!Array.isArray(state.settings.subjects)) {
+          state.settings.subjects = [...DEFAULT_SUBJECTS];
+        }
+        return state.settings.subjects;
+      }
+
+      function getAllSubjects() {
+        const base = ensureSubjectsList();
+        const seen = new Set();
+        const out = [];
+        const pushUnique = (val) => {
+          const clean = String(val || '').trim();
+          if (!clean) return;
+          const low = clean.toLowerCase();
+          if (seen.has(low)) return;
+          seen.add(low);
+          out.push(clean);
+        };
+        base.forEach(pushUnique);
+        (state.packages || []).forEach(p => pushUnique(p.subject));
+        return out;
+      }
+
+      function addSubjectToSettings(rawName) {
+        const clean = String(rawName || '').trim();
+        if (!clean) return { added: false, name: '' };
+        const list = ensureSubjectsList();
+        const existing = list.find(s => s.toLowerCase() === clean.toLowerCase());
+        if (existing) return { added: false, name: existing };
+        list.push(clean);
+        saveState();
+        return { added: true, name: clean };
       }
 
       function isStudentTargetedByPackage(pkg, stu) {
@@ -3472,8 +3683,11 @@
                 return `
                   <article class="card-3d p-6 flex flex-col justify-between transition-transform duration-150 hover:-translate-y-0.5">
                     <div>
-                      <div class="flex items-start justify-between gap-3 mb-3">
-                        <span class="px-2.5 py-1 rounded-xl text-xs font-extrabold border ${getCategoryBadgeClass(pkg.category)}">${esc(pkg.category)}</span>
+                      <div class="flex items-start justify-between gap-2 mb-3">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="px-2.5 py-1 rounded-xl text-xs font-extrabold border ${getCategoryBadgeClass(pkg.category)}">${esc(pkg.category)}</span>
+                          ${pkg.subject ? `<span class="px-2.5 py-1 rounded-xl text-xs font-bold bg-violet-50 text-violet-700 border border-violet-200"><i class="fa-solid fa-book mr-1"></i>${esc(pkg.subject)}</span>` : ''}
+                        </div>
                         ${statusBadge}
                       </div>
                       <h4 class="text-lg font-extrabold text-slate-900 leading-snug">${esc(pkg.title)}</h4>
@@ -5423,14 +5637,19 @@
 
       function renderAdminBank(container) {
         const launchFilter = uiState.bankLaunchFilter || 'READY';
+        const subjectFilter = uiState.bankSubjectFilter || 'ALL';
+        const allSubjects = getAllSubjects();
         const enriched = state.packages.map(pkg => ({ pkg, info: getPackageReadinessInfo(pkg) }));
         const readyList = enriched.filter(item => item.info.isReady);
         const draftList = enriched.filter(item => !item.info.isReady);
 
         const filteredPackages = enriched.filter(item => {
-          if (launchFilter === 'READY') return item.info.isReady;
-          if (launchFilter === 'DRAFT') return !item.info.isReady;
-          return true;
+          const matchLaunch = launchFilter === 'READY'
+            ? item.info.isReady
+            : (launchFilter === 'DRAFT' ? !item.info.isReady : true);
+          const matchSubject = subjectFilter === 'ALL' ||
+            String(item.pkg.subject || '').trim().toLowerCase() === subjectFilter.toLowerCase();
+          return matchLaunch && matchSubject;
         });
 
         const allSelected = filteredPackages.length > 0 && filteredPackages.every(item => uiState.bankPkgSelectedIds.includes(item.pkg.id));
@@ -5463,10 +5682,10 @@
               </div>
               <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex items-center justify-between">
                 <div>
-                  <div class="text-xs font-semibold text-slate-500">Peserta Terpetakan</div>
-                  <div class="text-2xl font-extrabold text-slate-900 tabular-nums mt-1">${totalAssignedMappings} Siswa</div>
+                  <div class="text-xs font-semibold text-slate-500">Mata Pelajaran</div>
+                  <div class="text-2xl font-extrabold text-violet-700 tabular-nums mt-1">${allSubjects.length} Mapel</div>
                 </div>
-                <div class="w-10 h-10 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center"><i class="fa-solid fa-users-viewfinder"></i></div>
+                <div class="w-10 h-10 rounded-xl bg-violet-50 text-violet-600 flex items-center justify-center"><i class="fa-solid fa-book"></i></div>
               </div>
             </section>
 
@@ -5478,6 +5697,10 @@
                     <option value="READY" ${launchFilter === 'READY' ? 'selected' : ''}>Paket Siap Diluncurkan (${readyList.length})</option>
                     <option value="ALL" ${launchFilter === 'ALL' ? 'selected' : ''}>Semua Paket Soal (${state.packages.length})</option>
                     <option value="DRAFT" ${launchFilter === 'DRAFT' ? 'selected' : ''}>Draft / Belum Siap (${draftList.length})</option>
+                  </select>
+                  <select id="bank-subject-filter" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                    <option value="ALL" ${subjectFilter === 'ALL' ? 'selected' : ''}>Semua Mata Pelajaran</option>
+                    ${allSubjects.map(subj => `<option value="${esc(subj)}" ${subjectFilter.toLowerCase() === subj.toLowerCase() ? 'selected' : ''}>${esc(subj)}</option>`).join('')}
                   </select>
                   ${uiState.bankPkgSelectedIds.length > 0 ? `
                     <button type="button" id="bank-bulk-launch-btn" class="px-3.5 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white">
@@ -5492,6 +5715,9 @@
                 <div class="flex flex-wrap items-center gap-2">
                   <button type="button" id="bank-toggle-global-key" class="px-3.5 py-2.5 rounded-xl text-xs font-bold border ${state.settings.showKeyToStudent ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100' : 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'}" title="Atur default tampil/sembunyikan kunci jawaban & pembahasan untuk siswa">
                     <i class="fa-solid ${state.settings.showKeyToStudent ? 'fa-key' : 'fa-eye-slash'} mr-1"></i> Kunci Global: ${state.settings.showKeyToStudent ? 'Tampil' : 'Sembunyi'}
+                  </button>
+                  <button type="button" id="manage-subjects-btn" class="px-3.5 py-2.5 rounded-xl text-xs font-bold bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200">
+                    <i class="fa-solid fa-book mr-1"></i> Mata Pelajaran
                   </button>
                   <button type="button" id="add-pkg-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white">
                     <i class="fa-solid fa-plus mr-1"></i> Tambah Paket Soal
@@ -5564,6 +5790,7 @@
                           </td>
                           <td class="px-4 py-4 max-w-sm">
                             <div class="flex flex-wrap items-center gap-1.5 mb-1">
+                              ${pkg.subject ? `<span class="inline-block px-2 py-0.5 rounded-md text-[11px] font-bold bg-violet-50 text-violet-700 border border-violet-200"><i class="fa-solid fa-book mr-1"></i>${esc(pkg.subject)}</span>` : ''}
                               <span class="inline-block px-2 py-0.5 rounded-md text-[11px] font-bold border ${getCategoryBadgeClass(pkg.category)}">${esc(pkg.category)}</span>
                               <span class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200">${esc(targetSummary)}</span>
                             </div>
@@ -5616,6 +5843,12 @@
           uiState.bankPkgSelectedIds = [];
           renderAdminContentOnly();
         };
+        document.getElementById('bank-subject-filter').onchange = (e) => {
+          uiState.bankSubjectFilter = e.target.value;
+          uiState.bankPkgSelectedIds = [];
+          renderAdminContentOnly();
+        };
+        document.getElementById('manage-subjects-btn').onclick = () => openSubjectsManagerModal(() => renderAdminContentOnly());
         document.getElementById('bank-select-all').onchange = (e) => {
           const ids = filteredPackages.map(item => item.pkg.id);
           if (e.target.checked) uiState.bankPkgSelectedIds = Array.from(new Set([...uiState.bankPkgSelectedIds, ...ids]));
@@ -6338,7 +6571,8 @@
             <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 shadow-sm px-4 sm:px-6 py-3">
               <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
                 <div class="min-w-0 flex-1">
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    ${pkg.subject ? `<span class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-violet-50 text-violet-700 border border-violet-200"><i class="fa-solid fa-book mr-1"></i>${esc(pkg.subject)}</span>` : ''}
                     <span class="px-2 py-0.5 rounded-md text-[11px] font-bold border ${getCategoryBadgeClass(pkg.category)}">${esc(pkg.category)}</span>
                     <span class="text-xs font-bold text-slate-500 tabular-nums">${qs.length} Soal · ${pkg.duration} Menit · ${esc(pkg.startTime)}–${esc(pkg.endTime)}</span>
                   </div>
@@ -6568,6 +6802,7 @@
               <div class="p-4 rounded-2xl border ${readinessInfo.isReady ? 'bg-emerald-50/70 border-emerald-200' : 'bg-amber-50/80 border-amber-200'} flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                 <div class="space-y-1">
                   <div class="font-extrabold text-slate-900 flex flex-wrap items-center gap-2">
+                    ${pkg.subject ? `<span class="px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200"><i class="fa-solid fa-book mr-1"></i>${esc(pkg.subject)}</span>` : ''}
                     <span class="px-2 py-0.5 rounded-md border ${getCategoryBadgeClass(pkg.category)}">${esc(pkg.category)}</span>
                     <span>${readinessInfo.isReady ? 'Siap Diujikan & Diluncurkan' : (readinessInfo.qCount === 0 ? 'Belum Siap (0 Soal)' : 'Status Draft / Ditahan')}</span>
                   </div>
@@ -6748,6 +6983,7 @@
             r.student.name.toLowerCase().includes(q) ||
             r.student.nis.toLowerCase().includes(q) ||
             (r.student.className || '').toLowerCase().includes(q) ||
+            (r.pkg.subject || '').toLowerCase().includes(q) ||
             r.pkg.title.toLowerCase().includes(q);
           return matchCls && matchQ;
         });
@@ -6851,7 +7087,10 @@
                             <div class="font-bold text-slate-900">${esc(r.student.name)}</div>
                             <div class="text-xs text-slate-500 tabular-nums">${esc(r.student.nis)} · ${esc(r.student.className)}</div>
                           </td>
-                          <td class="px-4 py-3.5 text-xs font-semibold text-slate-700">${esc(r.pkg.title)}</td>
+                          <td class="px-4 py-3.5">
+                            <div class="text-xs font-semibold text-slate-700">${esc(r.pkg.title)}</div>
+                            ${r.pkg.subject ? `<span class="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200">${esc(r.pkg.subject)}</span>` : ''}
+                          </td>
                           <td class="px-4 py-3.5 text-center">
                             <span class="inline-block px-2.5 py-1 rounded-lg text-xs font-bold ${statusStyles[r.status] || statusStyles.Standby}">${esc(r.status)}</span>
                           </td>
@@ -6985,16 +7224,20 @@
       // --- MENU 6: REKAP NILAI & LAPORAN ---
       function renderAdminRekap(container) {
         const pkgFilter = uiState.rekapPackageFilter;
+        const subjectFilter = uiState.rekapSubjectFilter || 'ALL';
         const clsFilter = uiState.rekapClassFilter || 'ALL';
+        const allSubjects = getAllSubjects();
         const distinctClasses = getDistinctStudentClasses();
         const q = uiState.rekapSearch.trim().toLowerCase();
 
         const filteredResults = state.results.filter(r => {
           const matchPkg = pkgFilter === 'ALL' || r.packageId === pkgFilter;
+          const pkgObj = state.packages.find(p => p.id === r.packageId);
+          const matchSubj = subjectFilter === 'ALL' || (pkgObj && String(pkgObj.subject || '').trim().toLowerCase() === subjectFilter.toLowerCase());
           const stu = state.users.find(u => u.id === r.studentId);
           const matchCls = clsFilter === 'ALL' || (stu && String(stu.className || '').trim() === clsFilter);
           const matchQ = !q || (stu && (stu.name.toLowerCase().includes(q) || stu.nis.toLowerCase().includes(q) || stu.className.toLowerCase().includes(q)));
-          return matchPkg && matchCls && matchQ;
+          return matchPkg && matchSubj && matchCls && matchQ;
         });
 
         const count = filteredResults.length;
@@ -7033,6 +7276,10 @@
                     <option value="ALL" ${pkgFilter === 'ALL' ? 'selected' : ''}>Semua Paket Ujian</option>
                     ${state.packages.map(p => `<option value="${esc(p.id)}" ${pkgFilter === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}
                   </select>
+                  <select id="rekap-subject-filter" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+                    <option value="ALL" ${subjectFilter === 'ALL' ? 'selected' : ''}>Semua Mata Pelajaran</option>
+                    ${allSubjects.map(subj => `<option value="${esc(subj)}" ${subjectFilter.toLowerCase() === subj.toLowerCase() ? 'selected' : ''}>${esc(subj)}</option>`).join('')}
+                  </select>
                   <select id="rekap-class-filter" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
                     <option value="ALL" ${clsFilter === 'ALL' ? 'selected' : ''}>Semua Kelas</option>
                     ${distinctClasses.map(c => `<option value="${esc(c)}" ${clsFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
@@ -7062,7 +7309,7 @@
                         <input type="checkbox" id="rekap-select-all" class="w-4 h-4 accent-indigo-600 rounded" ${allSelected ? 'checked' : ''} />
                       </th>
                       <th class="px-4 py-3.5">Peserta</th>
-                      <th class="px-4 py-3.5">Paket Ujian</th>
+                      <th class="px-4 py-3.5">Paket Ujian &amp; Mapel</th>
                       <th class="px-4 py-3.5 text-center">Pelanggaran</th>
                       <th class="px-4 py-3.5 text-right">Nilai</th>
                       <th class="px-4 py-3.5 text-center">Predikat &amp; KKM</th>
@@ -7086,7 +7333,10 @@
                             <div class="font-bold text-slate-900">${esc(stu ? stu.name : 'Siswa')}</div>
                             <div class="text-xs text-slate-500 tabular-nums">${esc(stu ? stu.nis : '-')} · ${esc(stu ? stu.className : '-')}</div>
                           </td>
-                          <td class="px-4 py-3.5 text-xs font-semibold text-slate-700">${esc(pkg ? pkg.title : r.packageTitle)}</td>
+                          <td class="px-4 py-3.5">
+                            <div class="text-xs font-semibold text-slate-700">${esc(pkg ? pkg.title : r.packageTitle)}</div>
+                            ${pkg && pkg.subject ? `<span class="inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200">${esc(pkg.subject)}</span>` : ''}
+                          </td>
                           <td class="px-4 py-3.5 text-center tabular-nums text-xs">${r.violations}/${state.settings.maxViolations}</td>
                           <td class="px-4 py-3.5 text-right font-extrabold tabular-nums text-slate-900">${r.score}</td>
                           <td class="px-4 py-3.5 text-center">
@@ -7111,6 +7361,11 @@
 
         document.getElementById('rekap-pkg-filter').onchange = (e) => {
           uiState.rekapPackageFilter = e.target.value;
+          uiState.rekapSelectedIds = [];
+          renderAdminContentOnly();
+        };
+        document.getElementById('rekap-subject-filter').onchange = (e) => {
+          uiState.rekapSubjectFilter = e.target.value;
           uiState.rekapSelectedIds = [];
           renderAdminContentOnly();
         };
@@ -7651,21 +7906,44 @@
               </div>
             </form>
 
-            <!-- Reset Data Demo -->
-            <section class="lg:col-span-4 bg-white rounded-3xl border border-rose-200 p-6 shadow-sm space-y-4">
-              <div class="w-11 h-11 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center">
-                <i class="fa-solid fa-rotate-left text-lg"></i>
-              </div>
-              <div>
-                <h3 class="text-base font-extrabold text-slate-900">Reset Data Demo Awal</h3>
-                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Mengembalikan seluruh data akun demo, 4 paket soal, 20 butir soal AKM/HOTS, nilai, dan pengaturan ke kondisi awal bawaan.
-                </p>
-              </div>
-              <button type="button" id="reset-demo-data-btn" class="w-full py-3 px-4 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors">
-                Reset Semua Data ke Default
-              </button>
-            </section>
+            <!-- Reset Data Demo & Kelola Mata Pelajaran -->
+            <div class="lg:col-span-4 space-y-6">
+              <section class="bg-white rounded-3xl border border-violet-200 p-6 shadow-sm space-y-4">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="w-11 h-11 rounded-2xl bg-violet-100 text-violet-700 flex items-center justify-center">
+                    <i class="fa-solid fa-book text-lg"></i>
+                  </div>
+                  <span class="px-2.5 py-1 rounded-xl text-xs font-bold bg-violet-50 text-violet-700 border border-violet-200 tabular-nums">${getAllSubjects().length} Mapel</span>
+                </div>
+                <div>
+                  <h3 class="text-base font-extrabold text-slate-900">Daftar Mata Pelajaran</h3>
+                  <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Tambah, ubah, atau hapus daftar mata pelajaran yang tersedia saat membuat paket soal CBT.
+                  </p>
+                </div>
+                <div class="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  ${getAllSubjects().map(subj => `<span class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">${esc(subj)}</span>`).join('')}
+                </div>
+                <button type="button" id="settings-manage-subjects-btn" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white transition-colors">
+                  <i class="fa-solid fa-pen-to-square mr-1.5"></i> Kelola Mata Pelajaran
+                </button>
+              </section>
+
+              <section class="bg-white rounded-3xl border border-rose-200 p-6 shadow-sm space-y-4">
+                <div class="w-11 h-11 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center">
+                  <i class="fa-solid fa-rotate-left text-lg"></i>
+                </div>
+                <div>
+                  <h3 class="text-base font-extrabold text-slate-900">Reset Data Demo Awal</h3>
+                  <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Mengembalikan seluruh data akun demo, 4 paket soal, 20 butir soal AKM/HOTS, nilai, dan pengaturan ke kondisi awal bawaan.
+                  </p>
+                </div>
+                <button type="button" id="reset-demo-data-btn" class="w-full py-3 px-4 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors">
+                  Reset Semua Data ke Default
+                </button>
+              </section>
+            </div>
 
             <!-- Sinkronisasi Data & Pengaturan (Draft ↔ Deploy) -->
             <section id="sync-bridge-section" class="lg:col-span-12 bg-white rounded-3xl border border-indigo-200 p-6 sm:p-8 shadow-sm space-y-6">
@@ -7687,7 +7965,7 @@
               </div>
 
               <!-- Ringkasan Data Server Aktif -->
-              <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
                   <div class="text-[11px] font-semibold text-slate-500">Akun Siswa</div>
                   <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.users.filter(u => u.role === 'student').length}</div>
@@ -7695,6 +7973,10 @@
                 <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
                   <div class="text-[11px] font-semibold text-slate-500">Guru / Admin</div>
                   <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.users.filter(u => u.role === 'admin').length}</div>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Mata Pelajaran</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${getAllSubjects().length}</div>
                 </div>
                 <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
                   <div class="text-[11px] font-semibold text-slate-500">Paket Soal</div>
@@ -7783,7 +8065,7 @@
 
                     <div class="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
                       <div class="text-xs font-bold text-slate-800">Langkah A — Unduh Data &amp; Pengaturan Server Ini</div>
-                      <p class="text-[11px] text-slate-500">Mencakup pengaturan sekolah, logo/favicon, akun guru &amp; siswa, paket, soal, sesi, dan nilai ujian.</p>
+                      <p class="text-[11px] text-slate-500">Mencakup pengaturan sekolah, mata pelajaran, logo/favicon, akun guru &amp; siswa, paket, soal, sesi, dan nilai ujian.</p>
                       <button type="button" id="sync-download-snapshot-btn" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white">
                         <i class="fa-solid fa-download mr-1.5"></i> Unduh Snapshot Lengkap (.json)
                       </button>
@@ -7801,6 +8083,50 @@
                         <input id="sync-upload-snapshot-input" type="file" accept=".json,application/json" class="hidden" />
                       </label>
                     </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Publish & Sinkron ke GitHub -->
+              <div class="p-5 rounded-2xl bg-gradient-to-br from-emerald-50/80 via-white to-indigo-50/70 border border-emerald-200 space-y-4">
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h4 class="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                      <i class="fa-brands fa-github text-slate-800 text-base"></i>
+                      3. Publish Aplikasi &amp; Sinkron ke GitHub (Semua Data + Pengaturan Terbawa)
+                    </h4>
+                    <p class="text-[11px] text-slate-600 mt-0.5 max-w-3xl">
+                      Setiap perubahan data &amp; pengaturan otomatis disiapkan ke snapshot repositori agar saat Anda melakukan <strong>Publish</strong> atau <strong>Sinkron ke GitHub</strong>, seluruh akun siswa/guru, mata pelajaran, paket, soal, nilai, dan pengaturan sekolah langsung terbawa.
+                    </p>
+                  </div>
+                  <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                    <i class="fa-solid fa-circle-check"></i> Siap Publish &amp; GitHub Pages
+                  </span>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div class="p-3.5 rounded-xl bg-white border border-slate-200 flex flex-col justify-between gap-3">
+                    <div>
+                      <div class="text-xs font-bold text-slate-800">Opsi A — Sinkronkan Snapshot ke Repositori (Untuk Publish / Push GitHub)</div>
+                      <p class="text-[11px] text-slate-500 mt-1">
+                        Menulis ulang snapshot data &amp; pengaturan terbaru ke paket repositori sebelum Anda menekan tombol <strong>Publish</strong> atau <strong>Save to GitHub</strong>.
+                      </p>
+                    </div>
+                    <button type="button" id="sync-publish-repo-btn" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors">
+                      <i class="fa-solid fa-floppy-disk mr-1.5"></i> Perbarui Snapshot Publish Repo Sekarang
+                    </button>
+                  </div>
+
+                  <div class="p-3.5 rounded-xl bg-white border border-slate-200 flex flex-col justify-between gap-3">
+                    <div>
+                      <div class="text-xs font-bold text-slate-800">Opsi B — Unduh File Tunggal <code class="px-1 py-0.5 bg-slate-100 rounded">index.html</code> Siap Upload GitHub Pages</div>
+                      <p class="text-[11px] text-slate-500 mt-1">
+                        Menghasilkan 1 file HTML lengkap dengan seluruh ${state.users.length} akun, ${state.packages.length} paket, ${state.questions.length} soal, mata pelajaran, ikon, dan pengaturan sekolah tertanam di dalamnya.
+                      </p>
+                    </div>
+                    <button type="button" id="sync-export-html-btn" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors">
+                      <i class="fa-solid fa-file-code mr-1.5"></i> Unduh index.html Lengkap (Siap Upload GitHub)
+                    </button>
                   </div>
                 </div>
               </div>
@@ -7887,6 +8213,10 @@
           applyBrandingAndFavicon();
           showToast('Pengaturan CBT, Site Icon, & Favicon berhasil disimpan.', 'success');
           renderAdminPanel();
+        };
+
+        document.getElementById('settings-manage-subjects-btn').onclick = () => {
+          openSubjectsManagerModal(() => renderAdminContentOnly());
         };
 
         document.getElementById('reset-demo-data-btn').onclick = () => {
@@ -8098,6 +8428,89 @@
             e.target.value = '';
           };
           reader.readAsText(file);
+        };
+
+        document.getElementById('sync-publish-repo-btn').onclick = async () => {
+          try {
+            if (adminSyncTimer) { clearTimeout(adminSyncTimer); adminSyncTimer = null; await pushAdminStateToServer(); }
+            const resp = await apiFetch('/api/admin/sync/publish-repo', { method: 'POST' });
+            if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+            if (resp && resp.mode === 'standalone') {
+              showToast('Data & pengaturan tersimpan lokal. Gunakan tombol Unduh index.html Lengkap untuk mengunggah ke GitHub Pages.', 'info', 5500);
+            } else {
+              showToast('Snapshot publish repositori berhasil diperbarui! Seluruh data & pengaturan siap dibawa saat Publish / Sync to GitHub.', 'success', 5500);
+            }
+          } catch (err) {
+            showToast(err.message || 'Gagal memperbarui snapshot publish repositori.', 'error');
+          }
+        };
+
+        document.getElementById('sync-export-html-btn').onclick = async () => {
+          try {
+            if (adminSyncTimer) { clearTimeout(adminSyncTimer); adminSyncTimer = null; await pushAdminStateToServer(); }
+            if (backendMode !== 'standalone') {
+              const headers = {};
+              if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+              const res = await fetch(resolveApiUrl('/api/admin/sync/export-html'), {
+                method: 'GET',
+                headers
+              });
+              if (!res.ok) {
+                throw new Error(`Gagal mengekspor HTML (${res.status}).`);
+              }
+              const htmlText = await res.text();
+              const blob = new Blob([htmlText], { type: 'text/html;charset=utf-8' });
+              const dlUrl = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = dlUrl;
+              a.download = 'index.html';
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(dlUrl);
+              showToast('File index.html lengkap (semua data & pengaturan tertanam) berhasil diunduh!', 'success', 5000);
+              return;
+            }
+
+            const snapshot = await apiFetch('/api/admin/sync/snapshot');
+            const safeJson = JSON.stringify(snapshot)
+              .replace(/</g, '\\u003c')
+              .replace(/>/g, '\\u003e')
+              .replace(/&/g, '\\u0026')
+              .replace(/\u2028/g, '\\u2028')
+              .replace(/\u2029/g, '\\u2029');
+            let baseHtml = '';
+            try {
+              const r = await fetch(window.location.href, { cache: 'no-store' });
+              if (r.ok) baseHtml = await r.text();
+            } catch (e) {}
+            if (!baseHtml || !/<html/i.test(baseHtml)) {
+              const clone = document.documentElement.cloneNode(true);
+              ['app-shell', 'modal-root', 'toast-container', 'print-area'].forEach(id => {
+                const el = clone.querySelector('#' + id);
+                if (el) el.innerHTML = '';
+              });
+              const oldEmb = clone.querySelector('#cbt-embedded-snapshot');
+              if (oldEmb) oldEmb.remove();
+              baseHtml = '<!doctype html>\n' + clone.outerHTML;
+            }
+            const embRegex = new RegExp('<script\\s+id=["\']cbt-embedded-snapshot["\'][^>]*>[\\s\\S]*?<\\/script>\\s*', 'gi');
+            const cleaned = baseHtml.replace(embRegex, '');
+            const tag = '  <script id="cbt-embedded-snapshot" type="application/json">' + safeJson + '<' + '/script>\n';
+            const finalHtml = cleaned.includes('</body>') ? cleaned.replace('</body>', `${tag}</body>`) : `${cleaned}\n${tag}`;
+            const blob = new Blob([finalHtml], { type: 'text/html;charset=utf-8' });
+            const dlUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = dlUrl;
+            a.download = 'index.html';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(dlUrl);
+            showToast('File index.html lengkap siap upload ke GitHub Pages berhasil diunduh!', 'success', 5000);
+          } catch (err) {
+            showToast(err.message || 'Gagal mengekspor index.html.', 'error');
+          }
         };
       }
 
@@ -8754,13 +9167,29 @@
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">Kategori</label>
-                <input id="f-pkg-cat" type="text" value="${esc(pkg ? pkg.category : 'Umum / AKM')}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" required />
+                <div class="flex items-center justify-between gap-2 mb-1">
+                  <label class="block text-xs font-bold text-slate-700">Mata Pelajaran</label>
+                  <button type="button" id="f-pkg-toggle-new-subj" class="text-[11px] font-bold text-violet-700 hover:text-violet-900">
+                    <i class="fa-solid fa-plus mr-0.5"></i> Mapel Baru
+                  </button>
+                </div>
+                <select id="f-pkg-subject" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white font-semibold text-slate-800">
+                  <option value="">-- Pilih / Umum --</option>
+                  ${getAllSubjects().map(subj => `<option value="${esc(subj)}" ${pkg && String(pkg.subject || '').trim().toLowerCase() === subj.toLowerCase() ? 'selected' : ''}>${esc(subj)}</option>`).join('')}
+                </select>
+                <div id="f-pkg-new-subj-box" class="hidden mt-2 flex items-center gap-1.5">
+                  <input id="f-pkg-new-subj-input" type="text" placeholder="Nama mapel baru..." class="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-violet-300 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-violet-500/30" />
+                  <button type="button" id="f-pkg-add-subj-btn" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white shrink-0">Tambah</button>
+                </div>
               </div>
               <div>
-                <label class="block text-xs font-bold text-slate-700 mb-1">Deskripsi Singkat</label>
-                <input id="f-pkg-desc" type="text" value="${esc(pkg ? pkg.description : '')}" placeholder="Ringkasan materi / petunjuk paket..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                <label class="block text-xs font-bold text-slate-700 mb-1">Kategori / Peminatan</label>
+                <input id="f-pkg-cat" type="text" value="${esc(pkg ? pkg.category : 'Umum / AKM')}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" required />
               </div>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Deskripsi Singkat</label>
+              <input id="f-pkg-desc" type="text" value="${esc(pkg ? pkg.description : '')}" placeholder="Ringkasan materi / petunjuk paket..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
             </div>
 
             <!-- Pilihan Mode Waktu Ujian: Waktu Mundur vs Jam Mulai & Jam Selesai -->
@@ -8982,6 +9411,40 @@
           });
         };
 
+        const subjSelectEl = document.getElementById('f-pkg-subject');
+        const newSubjBox = document.getElementById('f-pkg-new-subj-box');
+        const newSubjInput = document.getElementById('f-pkg-new-subj-input');
+        document.getElementById('f-pkg-toggle-new-subj').onclick = () => {
+          newSubjBox.classList.toggle('hidden');
+          if (!newSubjBox.classList.contains('hidden')) newSubjInput.focus();
+        };
+        function commitInlineNewSubject() {
+          const val = (newSubjInput.value || '').trim();
+          if (!val) {
+            showToast('Ketik nama mata pelajaran baru terlebih dahulu.', 'warning');
+            return;
+          }
+          const res = addSubjectToSettings(val);
+          const optExists = Array.from(subjSelectEl.options).find(o => o.value.toLowerCase() === res.name.toLowerCase());
+          if (!optExists) {
+            const opt = document.createElement('option');
+            opt.value = res.name;
+            opt.textContent = res.name;
+            subjSelectEl.appendChild(opt);
+          }
+          subjSelectEl.value = optExists ? optExists.value : res.name;
+          newSubjInput.value = '';
+          newSubjBox.classList.add('hidden');
+          showToast(res.added ? `Mata pelajaran "${res.name}" ditambahkan.` : `Mata pelajaran "${res.name}" dipilih.`, 'success');
+        }
+        document.getElementById('f-pkg-add-subj-btn').onclick = commitInlineNewSubject;
+        newSubjInput.onkeydown = (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            commitInlineNewSubject();
+          }
+        };
+
         document.getElementById('close-pkg-modal').onclick = closeModal;
         document.getElementById('cancel-pkg-modal').onclick = closeModal;
         if (document.getElementById('pkg-modal-preview-btn') && pkg) {
@@ -9009,9 +9472,17 @@
           const computedDuration = chosenTimerMode === 'schedule'
             ? getPackageWindowMinutes({ startTime, endTime })
             : Math.max(1, Number(durInput.value) || 40);
+          const chosenSubject = subjSelectEl.value.trim();
+          if (chosenSubject) {
+            const list = ensureSubjectsList();
+            if (!list.some(s => s.toLowerCase() === chosenSubject.toLowerCase())) {
+              list.push(chosenSubject);
+            }
+          }
 
           const payload = {
             title: document.getElementById('f-pkg-title').value.trim(),
+            subject: chosenSubject,
             category: document.getElementById('f-pkg-cat').value.trim(),
             duration: computedDuration,
             timerMode: chosenTimerMode,
@@ -9039,6 +9510,189 @@
           closeModal();
           renderAdminContentOnly();
         };
+      }
+
+      function openSubjectsManagerModal(onAfterClose) {
+        let editingIdx = -1;
+        let confirmDelIdx = -1;
+
+        function renderSubjectManagerInner() {
+          const list = getAllSubjects();
+          ensureSubjectsList();
+          state.settings.subjects = list;
+
+          openModal(`
+            <div class="p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 class="text-lg font-extrabold text-slate-900">Kelola Daftar Mata Pelajaran</h3>
+                <p class="text-xs text-slate-500 mt-0.5">Tambahkan, ubah nama, atau hapus mata pelajaran yang digunakan pada paket soal</p>
+              </div>
+              <button type="button" id="close-subj-modal" class="w-9 h-9 rounded-xl bg-white border border-slate-200 text-slate-500 hover:text-slate-900 flex items-center justify-center">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+            </div>
+            <div class="p-6 space-y-5 overflow-y-auto flex-1">
+              <form id="subj-add-form" class="flex flex-col sm:flex-row gap-2.5">
+                <input id="subj-add-input" type="text" placeholder="Ketik mata pelajaran baru (mis: PJOK, Seni Budaya, Bahasa Arab)..." class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-violet-500/30" required />
+                <button type="submit" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white whitespace-nowrap">
+                  <i class="fa-solid fa-plus mr-1"></i> Tambah Mata Pelajaran
+                </button>
+              </form>
+
+              <div class="border border-slate-200 rounded-2xl overflow-hidden">
+                <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 flex items-center justify-between">
+                  <span>Daftar Mata Pelajaran Tersedia</span>
+                  <span class="tabular-nums text-violet-700">${list.length} Mapel</span>
+                </div>
+                <div class="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                  ${list.length === 0 ? `
+                    <div class="p-6 text-center text-xs text-slate-500">Belum ada mata pelajaran terdaftar.</div>
+                  ` : list.map((subj, idx) => {
+                    const usedCount = state.packages.filter(p => String(p.subject || '').trim().toLowerCase() === subj.toLowerCase()).length;
+                    if (editingIdx === idx) {
+                      return `
+                        <div class="p-3 bg-violet-50/60 flex items-center gap-2">
+                          <input id="subj-edit-input" type="text" value="${esc(subj)}" class="flex-1 px-3 py-1.5 rounded-lg border border-violet-300 text-sm bg-white" />
+                          <button type="button" data-subj-save="${idx}" class="subj-save-btn px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white">Simpan</button>
+                          <button type="button" id="subj-edit-cancel" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-600">Batal</button>
+                        </div>
+                      `;
+                    }
+                    return `
+                      <div class="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                          <span class="w-7 h-7 rounded-lg bg-violet-50 text-violet-700 border border-violet-200 flex items-center justify-center text-xs shrink-0"><i class="fa-solid fa-book"></i></span>
+                          <span class="text-sm font-bold text-slate-800 truncate">${esc(subj)}</span>
+                          <span class="px-2 py-0.5 rounded-md text-[11px] font-semibold ${usedCount > 0 ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-100 text-slate-500'} tabular-nums shrink-0">${usedCount} paket</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          ${confirmDelIdx === idx ? `
+                            <span class="text-[11px] font-semibold text-rose-700 mr-1">${usedCount > 0 ? 'Dipakai paket! Hapus?' : 'Hapus?'}</span>
+                            <button type="button" data-subj-del-ok="${idx}" class="subj-del-ok-btn px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-600 text-white hover:bg-rose-700">Ya</button>
+                            <button type="button" id="subj-del-cancel" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700">Batal</button>
+                          ` : `
+                            <button type="button" data-subj-edit="${idx}" class="subj-edit-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100">Edit</button>
+                            <button type="button" data-subj-del="${idx}" class="subj-del-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 hover:bg-rose-100">Hapus</button>
+                          `}
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            </div>
+            <div class="p-4 border-t border-slate-100 bg-slate-50 flex justify-end">
+              <button type="button" id="done-subj-modal" class="px-5 py-2.5 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white">Selesai</button>
+            </div>
+          `, 'max-w-xl');
+
+          const finishClose = () => {
+            closeModal();
+            if (typeof onAfterClose === 'function') onAfterClose();
+          };
+          document.getElementById('close-subj-modal').onclick = finishClose;
+          document.getElementById('done-subj-modal').onclick = finishClose;
+
+          document.getElementById('subj-add-form').onsubmit = (ev) => {
+            ev.preventDefault();
+            const inp = document.getElementById('subj-add-input');
+            const val = (inp.value || '').trim();
+            if (!val) return;
+            const res = addSubjectToSettings(val);
+            if (!res.added) {
+              showToast(`Mata pelajaran "${res.name}" sudah ada dalam daftar.`, 'warning');
+              return;
+            }
+            showToast(`Mata pelajaran "${res.name}" berhasil ditambahkan.`, 'success');
+            if (typeof onAfterClose === 'function') onAfterClose();
+            renderSubjectManagerInner();
+          };
+
+          document.querySelectorAll('.subj-edit-btn').forEach(btn => {
+            btn.onclick = () => {
+              editingIdx = Number(btn.dataset.subjEdit);
+              confirmDelIdx = -1;
+              renderSubjectManagerInner();
+              const edInp = document.getElementById('subj-edit-input');
+              if (edInp) { edInp.focus(); edInp.select(); }
+            };
+          });
+          if (document.getElementById('subj-edit-cancel')) {
+            document.getElementById('subj-edit-cancel').onclick = () => {
+              editingIdx = -1;
+              renderSubjectManagerInner();
+            };
+          }
+          document.querySelectorAll('.subj-save-btn').forEach(btn => {
+            btn.onclick = () => {
+              const idx = Number(btn.dataset.subjSave);
+              const listNow = getAllSubjects();
+              const oldName = listNow[idx];
+              const newName = (document.getElementById('subj-edit-input').value || '').trim();
+              if (!newName) { showToast('Nama mata pelajaran tidak boleh kosong.', 'warning'); return; }
+              const dup = listNow.some((s, i) => i !== idx && s.toLowerCase() === newName.toLowerCase());
+              if (dup) { showToast(`Mata pelajaran "${newName}" sudah ada.`, 'warning'); return; }
+              listNow[idx] = newName;
+              state.settings.subjects = listNow;
+              state.packages.forEach(p => {
+                if (String(p.subject || '').trim().toLowerCase() === String(oldName || '').trim().toLowerCase()) {
+                  p.subject = newName;
+                }
+              });
+              if (uiState.bankSubjectFilter && uiState.bankSubjectFilter.toLowerCase() === String(oldName || '').toLowerCase()) {
+                uiState.bankSubjectFilter = newName;
+              }
+              if (uiState.rekapSubjectFilter && uiState.rekapSubjectFilter.toLowerCase() === String(oldName || '').toLowerCase()) {
+                uiState.rekapSubjectFilter = newName;
+              }
+              editingIdx = -1;
+              saveState();
+              showToast(`Mata pelajaran diperbarui menjadi "${newName}".`, 'success');
+              if (typeof onAfterClose === 'function') onAfterClose();
+              renderSubjectManagerInner();
+            };
+          });
+
+          document.querySelectorAll('.subj-del-btn').forEach(btn => {
+            btn.onclick = () => {
+              confirmDelIdx = Number(btn.dataset.subjDel);
+              editingIdx = -1;
+              renderSubjectManagerInner();
+            };
+          });
+          if (document.getElementById('subj-del-cancel')) {
+            document.getElementById('subj-del-cancel').onclick = () => {
+              confirmDelIdx = -1;
+              renderSubjectManagerInner();
+            };
+          }
+          document.querySelectorAll('.subj-del-ok-btn').forEach(btn => {
+            btn.onclick = () => {
+              const idx = Number(btn.dataset.subjDelOk);
+              const listNow = getAllSubjects();
+              const removed = listNow[idx];
+              state.settings.subjects = listNow.filter((_, i) => i !== idx);
+              state.packages.forEach(p => {
+                if (String(p.subject || '').trim().toLowerCase() === String(removed || '').trim().toLowerCase()) {
+                  p.subject = '';
+                }
+              });
+              if (uiState.bankSubjectFilter && uiState.bankSubjectFilter.toLowerCase() === String(removed || '').toLowerCase()) {
+                uiState.bankSubjectFilter = 'ALL';
+              }
+              if (uiState.rekapSubjectFilter && uiState.rekapSubjectFilter.toLowerCase() === String(removed || '').toLowerCase()) {
+                uiState.rekapSubjectFilter = 'ALL';
+              }
+              confirmDelIdx = -1;
+              saveState();
+              showToast(`Mata pelajaran "${removed}" dihapus.`, 'success');
+              if (typeof onAfterClose === 'function') onAfterClose();
+              renderSubjectManagerInner();
+            };
+          });
+        }
+
+        renderSubjectManagerInner();
       }
 
       function openQuestionCrudModal(qId, onReturnCallback) {
@@ -9533,8 +10187,15 @@
         return 'PG_SINGLE';
       }
 
-      function resolveOrCreatePackageByName(pkgNameRaw, fallbackPkgId) {
+      function resolveOrCreatePackageByName(pkgNameRaw, fallbackPkgId, subjectRaw) {
         const raw = String(pkgNameRaw || '').trim();
+        const subjClean = String(subjectRaw || '').trim();
+        if (subjClean) {
+          const list = ensureSubjectsList();
+          if (!list.some(s => s.toLowerCase() === subjClean.toLowerCase())) {
+            list.push(subjClean);
+          }
+        }
         if (!raw) {
           return fallbackPkgId || (state.packages[0] ? state.packages[0].id : null);
         }
@@ -9543,10 +10204,14 @@
         if (!found) {
           found = state.packages.find(p => p.title.toLowerCase().includes(low) || low.includes(p.category.toLowerCase()));
         }
-        if (found) return found.id;
+        if (found) {
+          if (subjClean && !found.subject) found.subject = subjClean;
+          return found.id;
+        }
         const newPkg = {
           id: uid('pkg'),
           title: raw,
+          subject: subjClean || 'Umum / AKM',
           category: raw.slice(0, 24),
           duration: 40,
           description: `Paket soal impor (${raw})`,
@@ -9594,6 +10259,7 @@
 
         const idxMap = {
           pkg: findCol(['paket', 'paketsoal', 'namapaket', 'package'], 0),
+          subject: findCol(['matapelajaran', 'mapel', 'subject'], -1),
           type: findCol(['tipesoal', 'tipe', 'type', 'jenissoal'], 1),
           stimulus: findCol(['stimulus', 'wacana'], 2),
           prompt: findCol(['pertanyaan', 'soal', 'prompt'], 3),
@@ -9623,7 +10289,7 @@
 
           const pkgId = defaultPackageId && defaultPackageId !== '__FROM_FILE__'
             ? defaultPackageId
-            : resolveOrCreatePackageByName(getVal(idxMap.pkg), state.packages[0] ? state.packages[0].id : null);
+            : resolveOrCreatePackageByName(getVal(idxMap.pkg), state.packages[0] ? state.packages[0].id : null, getVal(idxMap.subject));
           if (!pkgId) continue;
 
           const type = normalizeQuestionTypeCode(getVal(idxMap.type));
@@ -10207,16 +10873,21 @@
 
       function exportBankPackages(fmt) {
         const launchFilter = uiState.bankLaunchFilter || 'READY';
+        const subjectFilter = uiState.bankSubjectFilter || 'ALL';
         const items = state.packages
           .map(pkg => ({ pkg, info: getPackageReadinessInfo(pkg) }))
           .filter(item => {
-            if (launchFilter === 'READY') return item.info.isReady;
-            if (launchFilter === 'DRAFT') return !item.info.isReady;
-            return true;
+            const matchLaunch = launchFilter === 'READY'
+              ? item.info.isReady
+              : (launchFilter === 'DRAFT' ? !item.info.isReady : true);
+            const matchSubject = subjectFilter === 'ALL' ||
+              String(item.pkg.subject || '').trim().toLowerCase() === subjectFilter.toLowerCase();
+            return matchLaunch && matchSubject;
           });
-        const headers = ['Judul Paket Soal', 'Kategori', 'Jumlah Soal', 'Komposisi Tipe', 'Durasi (Menit)', 'Jadwal', 'Token', 'Status Peluncuran', 'Peserta Ditugaskan'];
+        const headers = ['Judul Paket Soal', 'Mata Pelajaran', 'Kategori', 'Jumlah Soal', 'Komposisi Tipe', 'Durasi (Menit)', 'Jadwal', 'Token', 'Status Peluncuran', 'Peserta Ditugaskan'];
         const rows = items.map(({ pkg, info }) => [
           pkg.title,
+          pkg.subject || '-',
           pkg.category,
           info.qCount,
           formatTypeComposition(info.typeCounts),
@@ -10280,7 +10951,7 @@
       }
 
       function exportRekapData(fmt, resultsList) {
-        const headers = ['NIS', 'Nama Siswa', 'Kelas', 'Paket Ujian', 'Nilai', 'Predikat', 'Status KKM', 'Pelanggaran', 'Waktu Selesai'];
+        const headers = ['NIS', 'Nama Siswa', 'Kelas', 'Mata Pelajaran', 'Paket Ujian', 'Nilai', 'Predikat', 'Status KKM', 'Pelanggaran', 'Waktu Selesai'];
         const rows = resultsList.map(r => {
           const stu = state.users.find(u => u.id === r.studentId);
           const pkg = state.packages.find(p => p.id === r.packageId);
@@ -10290,6 +10961,7 @@
             stu ? stu.nis : '-',
             stu ? stu.name : 'Siswa',
             stu ? stu.className : '-',
+            pkg && pkg.subject ? pkg.subject : '-',
             pkg ? pkg.title : r.packageTitle,
             r.score,
             pred.grade,
@@ -10397,12 +11069,16 @@
 
       function printBankPackages() {
         const launchFilter = uiState.bankLaunchFilter || 'READY';
+        const subjectFilter = uiState.bankSubjectFilter || 'ALL';
         const items = state.packages
           .map(pkg => ({ pkg, info: getPackageReadinessInfo(pkg) }))
           .filter(item => {
-            if (launchFilter === 'READY') return item.info.isReady;
-            if (launchFilter === 'DRAFT') return !item.info.isReady;
-            return true;
+            const matchLaunch = launchFilter === 'READY'
+              ? item.info.isReady
+              : (launchFilter === 'DRAFT' ? !item.info.isReady : true);
+            const matchSubject = subjectFilter === 'ALL' ||
+              String(item.pkg.subject || '').trim().toLowerCase() === subjectFilter.toLowerCase();
+            return matchLaunch && matchSubject;
           });
         triggerPrint(`
           ${buildKopSekolahHtml('Daftar Paket Soal Siap Diluncurkan — CBT Adaptif')}
@@ -10411,6 +11087,7 @@
               <tr>
                 <th style="width:28px;">No</th>
                 <th>Judul Paket Soal</th>
+                <th>Mata Pelajaran</th>
                 <th>Kategori</th>
                 <th style="text-align:center;">Jml Soal</th>
                 <th>Durasi &amp; Jadwal</th>
@@ -10424,6 +11101,7 @@
                 <tr>
                   <td>${i + 1}</td>
                   <td><strong>${esc(pkg.title)}</strong><br/><span style="font-size:10px;color:#475569;">${esc(formatTypeComposition(info.typeCounts))}</span></td>
+                  <td>${esc(pkg.subject || '-')}</td>
                   <td>${esc(pkg.category)}</td>
                   <td style="text-align:center;font-weight:700;">${info.qCount}</td>
                   <td>${pkg.duration} mnt (${esc(pkg.startTime)}–${esc(pkg.endTime)})</td>
@@ -10448,7 +11126,7 @@
               const pkg = state.packages.find(p => p.id === q.packageId);
               return `
                 <div class="print-break-inside-avoid" style="border: 1px solid #CBD5E1; border-radius: 8px; padding: 10px; margin-bottom: 10px;">
-                  <div style="font-weight: 700; margin-bottom: 4px;">${i + 1}. [${esc(getTypeLabel(q.type))}] — ${esc(pkg ? pkg.title : '-')}</div>
+                  <div style="font-weight: 700; margin-bottom: 4px;">${i + 1}. [${esc(getTypeLabel(q.type))}] — ${esc(pkg ? pkg.title : '-')}${pkg && pkg.subject ? ` (${esc(pkg.subject)})` : ''}</div>
                   ${q.stimulus ? `<div style="background:#F8FAFC; padding:6px; border:1px solid #E2E8F0; margin-bottom:4px;"><strong>Stimulus:</strong> ${esc(q.stimulus)}</div>` : ''}
                   ${q.promptImage ? `<div style="margin-bottom:6px;"><img src="${esc(q.promptImage)}" style="max-height:140px;object-fit:contain;border:1px solid #E2E8F0;border-radius:6px;" /></div>` : ''}
                   <div style="margin-bottom: 4px;">${esc(getQuestionSummaryLabel(q))}</div>
@@ -10481,7 +11159,7 @@
                 <th>NIS</th>
                 <th>Nama Peserta</th>
                 <th>Kelas</th>
-                <th>Paket Ujian</th>
+                <th>Paket Ujian &amp; Mapel</th>
                 <th style="text-align:right;">Nilai</th>
                 <th style="text-align:center;">Predikat</th>
                 <th style="text-align:center;">Keterangan</th>
@@ -10499,7 +11177,7 @@
                     <td>${esc(stu ? stu.nis : '-')}</td>
                     <td>${esc(stu ? stu.name : 'Siswa')}</td>
                     <td>${esc(stu ? stu.className : '-')}</td>
-                    <td>${esc(pkg ? pkg.title : r.packageTitle)}</td>
+                    <td>${esc(pkg ? pkg.title : r.packageTitle)}${pkg && pkg.subject ? `<br/><span style="font-size:10px;color:#475569;">Mapel: ${esc(pkg.subject)}</span>` : ''}</td>
                     <td style="text-align:right; font-weight:700;">${r.score}</td>
                     <td style="text-align:center;">${pred.grade}</td>
                     <td style="text-align:center;">${pass ? 'Tuntas' : 'Belum Tuntas'}</td>
@@ -10528,6 +11206,7 @@
               <tr><th>NIS / NISN</th><td>${esc(stu ? stu.nis : '-')} / ${esc(stu ? stu.nisn : '-')}</td></tr>
               <tr><th>Kelas / Kategori</th><td>${esc(stu ? stu.className : '-')} · ${esc(stu ? stu.category : '-')} (+${stu ? stu.extraTimePct : 0}% waktu)</td></tr>
               <tr><th>Paket Ujian</th><td>${esc(pkg ? pkg.title : res.packageTitle)}</td></tr>
+              <tr><th>Mata Pelajaran</th><td>${esc(pkg && pkg.subject ? pkg.subject : '-')}</td></tr>
               <tr><th>Waktu Pengumpulan</th><td>${formatDateTime(res.submittedAt)}</td></tr>
               <tr><th>Catatan Proctoring</th><td>${res.violations}/${state.settings.maxViolations} pelanggaran tercatat</td></tr>
               <tr><th>Nilai Akhir</th><td style="font-size:15px; font-weight:800;">${res.score} (Predikat ${pred.grade} — ${pass ? 'TUNTAS KKM' : 'BELUM TUNTAS KKM'})</td></tr>
@@ -10593,6 +11272,9 @@
       (async function initApp() {
         applyBrandingAndFavicon();
         await probeBackendHealth();
+        if (backendMode === 'standalone') {
+          await hydrateStandaloneFromPublishedSnapshot();
+        }
         await fetchPublicBootstrap();
         startLiveSyncPolling();
         renderApp();

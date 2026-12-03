@@ -11,6 +11,7 @@ import {
   createAuthSession,
   db,
   ensureSeeded,
+  exportPublishedSnapshotToPublic,
   getAllBroadcasts,
   getAllPackages,
   getPackageWindowMinutes,
@@ -133,7 +134,8 @@ app.get('/api/public/bootstrap', (_req, res) => {
       siteTitle: settings.siteTitle,
       siteIcon: settings.siteIcon,
       faviconUrl: settings.faviconUrl,
-      showDemoLogin
+      showDemoLogin,
+      subjects: Array.isArray(settings.subjects) ? settings.subjects : []
     },
     adminSetupRequired: isAdminSetupRequired(),
     demoStudents
@@ -337,6 +339,7 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
       return {
         id: pkg.id,
         title: pkg.title,
+        subject: pkg.subject || '',
         category: pkg.category,
         duration: pkg.timerMode === 'schedule' ? getPackageWindowMinutes(pkg) : pkg.duration,
         timerMode: pkg.timerMode === 'schedule' ? 'schedule' : 'duration',
@@ -376,7 +379,8 @@ app.get('/api/student/portal', requireAuth, (req: AuthedRequest, res) => {
       showKeyToStudent: settings.showKeyToStudent,
       siteTitle: settings.siteTitle,
       siteIcon: settings.siteIcon,
-      faviconUrl: settings.faviconUrl
+      faviconUrl: settings.faviconUrl,
+      subjects: Array.isArray(settings.subjects) ? settings.subjects : []
     },
     packages: targetedPackages,
     sessions: mySessions,
@@ -656,6 +660,8 @@ app.post('/api/student/exam/submit', requireAuth, (req: AuthedRequest, res) => {
      ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
   ).run(sessId, me.id, pkg.id, JSON.stringify(sessPayload), submittedAt);
 
+  exportPublishedSnapshotToPublic();
+
   const showKey = isPackageKeyVisible(pkg, settings);
   res.json({
     result: resultRecord,
@@ -811,6 +817,54 @@ app.get('/api/admin/sync/snapshot', requireAdmin, (_req, res) => {
   res.json(buildSyncSnapshot());
 });
 
+app.post('/api/admin/sync/publish-repo', requireAdmin, (_req, res) => {
+  const out = exportPublishedSnapshotToPublic();
+  if (!out.ok) {
+    res.status(500).json({ error: 'PUBLISH_EXPORT_FAILED', message: 'Gagal menulis file snapshot publish ke folder public.' });
+    return;
+  }
+  const sum = out.summary;
+  saveSyncConfig({
+    lastSyncAt: out.exportedAt,
+    lastSyncStatus: 'success',
+    lastSyncMessage: `Snapshot publish repo diperbarui (${sum?.students ?? 0} siswa, ${sum?.packages ?? 0} paket, ${sum?.questions ?? 0} soal, ${(out.sizeBytes / 1024).toFixed(0)} KB).`
+  });
+  res.json({ ...out, syncStatus: getPublicSyncStatus() });
+});
+
+app.get('/api/admin/sync/export-html', requireAdmin, (_req, res) => {
+  const candidates = [
+    path.resolve(process.cwd(), 'index.html'),
+    path.resolve(process.cwd(), 'dist', 'index.html')
+  ];
+  const htmlPath = candidates.find((p) => fs.existsSync(p));
+  if (!htmlPath) {
+    res.status(404).json({ error: 'HTML_NOT_FOUND', message: 'Template index.html tidak ditemukan.' });
+    return;
+  }
+  const rawHtml = fs.readFileSync(htmlPath, 'utf8');
+  const cleanedHtml = rawHtml.replace(
+    /<script\s+id=["']cbt-embedded-snapshot["'][^>]*>[\s\S]*?<\/script>\s*/gi,
+    ''
+  );
+  const snapshot = buildSyncSnapshot();
+  const safeJson = JSON.stringify(snapshot)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const embeddedTag = `  <script id="cbt-embedded-snapshot" type="application/json">${safeJson}</script>\n`;
+  const finalHtml = cleanedHtml.includes('</body>')
+    ? cleanedHtml.replace('</body>', `${embeddedTag}</body>`)
+    : `${cleanedHtml}\n${embeddedTag}`;
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="index.html"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(finalHtml);
+});
+
 app.post('/api/admin/sync/import', requireAdmin, (req: AuthedRequest, res) => {
   try {
     const snapshot = req.body?.snapshot || req.body;
@@ -956,6 +1010,7 @@ app.post('/api/admin/users/:id/password', requireAdmin, (req, res) => {
     'UPDATE users SET password_hash = ?, password_is_nisn = ?, pin_display = ? WHERE id = ?'
   ).run(pwHash, isNisn, pinDisp, userId);
 
+  exportPublishedSnapshotToPublic();
   const updated = getUserRowById(userId)!;
   res.json({ ok: true, user: rowToApiUser(updated) });
 });
@@ -1127,6 +1182,8 @@ app.post('/api/admin/import-local-backup', requireAdmin, (req, res) => {
     res.status(500).json({ error: 'MIGRATION_FAILED', message: err?.message || 'Gagal migrasi data lokal ke server.' });
     return;
   }
+
+  exportPublishedSnapshotToPublic();
 
   res.json({
     ok: true,

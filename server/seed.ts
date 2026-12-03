@@ -14,7 +14,27 @@ export interface SeedSettings {
   siteIcon: string;
   faviconUrl: string;
   showDemoLogin?: boolean;
+  subjects?: string[];
 }
+
+export const DEFAULT_SUBJECTS: string[] = [
+  'Umum / AKM',
+  'Matematika',
+  'Bahasa Indonesia',
+  'Bahasa Inggris',
+  'Fisika',
+  'Kimia',
+  'Biologi',
+  'IPA Terpadu',
+  'Ekonomi',
+  'Sosiologi',
+  'Geografi',
+  'Sejarah',
+  'IPS Terpadu',
+  'Informatika',
+  'PPKn',
+  'Pendidikan Agama'
+];
 
 export interface SeedUser {
   id: string;
@@ -59,7 +79,8 @@ export function createSeedSettings(): SeedSettings {
     siteTitle: 'CBT Adaptif AKM & HOTS — Platform Asesmen Digital Sekolah',
     siteIcon: '',
     faviconUrl: '',
-    showDemoLogin: false
+    showDemoLogin: false,
+    subjects: [...DEFAULT_SUBJECTS]
   };
 }
 
@@ -189,6 +210,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_akm',
       title: 'Asesmen Kompetensi Minimum (AKM) Literasi & Numerasi',
+      subject: 'Umum / AKM',
       category: 'Umum / AKM',
       duration: 40,
       description: 'Mengukur penalaran literasi membaca teks informasi/sastra dan numerasi terapan berbasis konteks kehidupan sehari-hari.',
@@ -202,6 +224,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_saintek',
       title: 'Ujian Peminatan Saintek',
+      subject: 'IPA Terpadu',
       category: 'Saintek',
       duration: 45,
       description: 'Evaluasi penguasaan konsep HOTS Fisika, Biologi, Kimia, dan Matematika Peminatan IPA.',
@@ -215,6 +238,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_soshum',
       title: 'Ujian Peminatan Soshum',
+      subject: 'IPS Terpadu',
       category: 'Soshum',
       duration: 45,
       description: 'Asesmen penalaran Ekonomi, Sosiologi, Geografi, dan Sejarah Indonesia berbasis studi kasus.',
@@ -228,6 +252,7 @@ export function createSeedPackages() {
     {
       id: 'pkg_remedial',
       title: 'Program Penguatan & Remedial Konsep Dasar',
+      subject: 'Matematika',
       category: 'Remedial',
       duration: 40,
       description: 'Paket penguatan esensial numerasi dasar, literasi paragraf, logika himpunan, dan manajemen finansial.',

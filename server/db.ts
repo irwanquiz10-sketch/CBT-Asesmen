@@ -273,13 +273,98 @@ export function isAdminSetupRequired(): boolean {
   return !adm.password_hash;
 }
 
+const PUBLIC_SNAPSHOT_FILENAME = 'cbt-published-snapshot.json';
+
+export function getPublishedSnapshotCandidatePaths(): string[] {
+  return [
+    path.resolve(process.cwd(), 'public', PUBLIC_SNAPSHOT_FILENAME),
+    path.resolve(process.cwd(), 'dist', PUBLIC_SNAPSHOT_FILENAME)
+  ];
+}
+
+export function loadPublishedSnapshotFromDisk(): any | null {
+  for (const filePath of getPublishedSnapshotCandidatePaths()) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (!raw.trim()) continue;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.settings &&
+        Array.isArray(parsed.users) &&
+        Array.isArray(parsed.packages)
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Ignore malformed candidate file and try next
+    }
+  }
+  return null;
+}
+
+export function exportPublishedSnapshotToPublic(): {
+  ok: boolean;
+  exportedAt: string;
+  sizeBytes: number;
+  summary?: ReturnType<typeof getPublicSyncStatus>['summary'];
+} {
+  try {
+    const snapshot = buildSyncSnapshot();
+    const json = JSON.stringify(snapshot);
+    const sizeBytes = Buffer.byteLength(json, 'utf8');
+    const publicDir = path.resolve(process.cwd(), 'public');
+    fs.mkdirSync(publicDir, { recursive: true });
+    fs.writeFileSync(path.resolve(publicDir, PUBLIC_SNAPSHOT_FILENAME), json, 'utf8');
+
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      try {
+        fs.writeFileSync(path.resolve(distDir, PUBLIC_SNAPSHOT_FILENAME), json, 'utf8');
+      } catch {
+        // Ignore if dist is read-only
+      }
+    }
+
+    return {
+      ok: true,
+      exportedAt: snapshot.exportedAt,
+      sizeBytes,
+      summary: getPublicSyncStatus().summary
+    };
+  } catch (err) {
+    console.warn('Gagal menulis cbt-published-snapshot.json:', (err as any)?.message || err);
+    return {
+      ok: false,
+      exportedAt: new Date().toISOString(),
+      sizeBytes: 0
+    };
+  }
+}
+
 export function ensureSeeded(): void {
+  const userCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  const pkgCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM packages').get() as { cnt: number };
+
+  // On a brand new database (e.g., freshly published server), hydrate from committed repo snapshot if available
+  if ((userCountRow?.cnt || 0) === 0 && (pkgCountRow?.cnt || 0) === 0) {
+    const publishedSnap = loadPublishedSnapshotFromDisk();
+    if (publishedSnap) {
+      syncAdminFullState(publishedSnap, 'adm_1', { skipPublicExport: true });
+      db.prepare(
+        "UPDATE users SET category = 'Koordinator CBT' WHERE id = 'adm_1' AND category = 'Admin' AND class_name = 'Koordinator CBT'"
+      ).run();
+      return;
+    }
+  }
+
   const existingSettings = db.prepare('SELECT key FROM settings WHERE key = ?').get('app');
   if (!existingSettings) {
     saveSettings(createSeedSettings());
   }
 
-  const userCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
   if ((userCountRow?.cnt || 0) === 0) {
     const seedUsers = createSeedUsers();
     const insertUser = db.prepare(`
@@ -291,7 +376,7 @@ export function ensureSeeded(): void {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     seedUsers.forEach((u, idx) => {
-      const pwHash = u.role === 'student' && u.defaultPlainPassword
+      const pwHash = u.role === 'student' && u.defaultPlainPassword && u.defaultPlainPassword !== u.nisn
         ? hashPassword(u.defaultPlainPassword)
         : '';
       const isNisn = u.role === 'student' ? 1 : 0;
@@ -340,13 +425,12 @@ export function ensureSeeded(): void {
           lowerUser === `siswa${r.nis.toLowerCase()}`;
         if (isLegacyUsername) {
           const targetUsername = resolveUniqueUsername(r.nis, r.id);
-          updateCred.run(targetUsername, hashPassword(r.nisn), r.nisn, r.id);
+          updateCred.run(targetUsername, '', r.nisn, r.id);
         }
       }
     });
   }
 
-  const pkgCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM packages').get() as { cnt: number };
   if ((pkgCountRow?.cnt || 0) === 0) {
     const pkgs = createSeedPackages();
     const insPkg = db.prepare('INSERT INTO packages (id, data_json, sort_order) VALUES (?, ?, ?)');
@@ -357,12 +441,35 @@ export function ensureSeeded(): void {
       'INSERT INTO questions (id, package_id, data_json, sort_order) VALUES (?, ?, ?, ?)'
     );
     qs.forEach((q, idx) => insQ.run(q.id, q.packageId, JSON.stringify(q), idx));
+  } else {
+    // Backfill default subject for seeded packages upgraded from older schema
+    const defaultPkgSubjects = new Map(createSeedPackages().map((p) => [p.id, p.subject || '']));
+    const existingPkgs = db.prepare('SELECT id, data_json FROM packages').all() as { id: string; data_json: string }[];
+    const updPkg = db.prepare('UPDATE packages SET data_json = ? WHERE id = ?');
+    existingPkgs.forEach((row) => {
+      try {
+        const parsed = JSON.parse(row.data_json);
+        const fallbackSubj = defaultPkgSubjects.get(row.id);
+        if (fallbackSubj && !String(parsed.subject || '').trim()) {
+          parsed.subject = fallbackSubj;
+          updPkg.run(JSON.stringify(parsed), row.id);
+        }
+      } catch {
+        // ignore malformed row
+      }
+    });
   }
 
   // Keep primary coordinator category aligned with UI role preset
   db.prepare(
     "UPDATE users SET category = 'Koordinator CBT' WHERE id = 'adm_1' AND category = 'Admin' AND class_name = 'Koordinator CBT'"
   ).run();
+
+  // Ensure repo snapshot exists on disk so Publish / Sync to GitHub carries current DB & settings
+  const primaryPublicSnap = path.resolve(process.cwd(), 'public', PUBLIC_SNAPSHOT_FILENAME);
+  if (!fs.existsSync(primaryPublicSnap)) {
+    exportPublishedSnapshotToPublic();
+  }
 }
 
 export function resolveUniqueUsername(desired: string, excludeUserId?: string): string {
@@ -457,7 +564,11 @@ export function getFullAdminState() {
   };
 }
 
-export function syncAdminFullState(payload: any, currentAdminId: string): void {
+export function syncAdminFullState(
+  payload: any,
+  currentAdminId: string,
+  options?: { skipPublicExport?: boolean }
+): void {
   db.exec('BEGIN IMMEDIATE;');
   try {
     const prevSettings = getSettings();
@@ -560,18 +671,34 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
             pwHash = prev.password_hash;
             pwIsNisn = 1;
             pinDisp = nisn;
+          } else if (role === 'student' && nisn && explicitPw === nisn) {
+            // NISN default login verifies in constant time without blocking event loop with 1000+ scryptSync calls
+            pwHash = '';
+            pwIsNisn = 1;
+            pinDisp = nisn;
           } else {
             pwHash = hashPassword(explicitPw);
             pwIsNisn = role === 'student' && nisn && explicitPw === nisn ? 1 : 0;
             pinDisp = role === 'student' ? String(u.pin || explicitPw) : '';
           }
         } else if (!prev && role === 'student') {
-          const fallbackPw = nisn || String(u.pin || '').trim() || nis || '123456';
-          pwHash = hashPassword(fallbackPw);
-          pwIsNisn = nisn && fallbackPw === nisn ? 1 : 0;
-          pinDisp = String(u.pin || fallbackPw);
+          const customPin = u.passwordIsNisn === false ? String(u.pin || '').trim() : '';
+          if (customPin) {
+            pwHash = hashPassword(customPin);
+            pwIsNisn = 0;
+            pinDisp = customPin;
+          } else if (nisn) {
+            pwHash = '';
+            pwIsNisn = 1;
+            pinDisp = nisn;
+          } else {
+            const fallbackPw = String(u.pin || '').trim() || nis || '123456';
+            pwHash = hashPassword(fallbackPw);
+            pwIsNisn = 0;
+            pinDisp = fallbackPw;
+          }
         } else if (prev && role === 'student' && prev.password_is_nisn === 1 && nisn && prev.nisn !== nisn) {
-          pwHash = hashPassword(nisn);
+          pwHash = '';
           pwIsNisn = 1;
           pinDisp = nisn;
         }
@@ -690,6 +817,10 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;
+  }
+
+  if (!options?.skipPublicExport) {
+    exportPublishedSnapshotToPublic();
   }
 }
 
@@ -903,6 +1034,7 @@ export function applySyncSnapshot(
       db.exec('ROLLBACK;');
       throw err;
     }
+    exportPublishedSnapshotToPublic();
     return { appliedMode: mode, summary: getPublicSyncStatus().summary };
   }
 
@@ -978,7 +1110,7 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
       const nis = String(r.nis || '').trim() || String(24001 + idx);
       const nisn = String(r.nisn || '').trim() || nis;
       const username = resolveUniqueUsername(nis, r.id);
-      upd.run(username, hashPassword(nisn), nisn, nis, nisn, r.id);
+      upd.run(username, '', nisn, nis, nisn, r.id);
       updatedCount += 1;
     });
     db.exec('COMMIT;');
@@ -987,6 +1119,7 @@ export function activateStudentsToNisNisn(studentIds?: string[]): {
     throw err;
   }
 
+  exportPublishedSnapshotToPublic();
   return {
     updatedCount,
     users: getAllUserRows().map(rowToApiUser)
@@ -1067,6 +1200,8 @@ export function resetDatabaseToSeedPreservingAdmin(): void {
     db.exec('ROLLBACK;');
     throw err;
   }
+
+  exportPublishedSnapshotToPublic();
 }
 
 // --- Shared CBT Domain Logic (Targeting, Schedule, Scoring) ---
