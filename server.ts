@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   activateStudentsToNisNisn,
+  applySyncSnapshot,
+  buildSyncSnapshot,
   computeExamResult,
   computeScheduleRemainingSeconds,
   createAuthSession,
@@ -18,7 +20,9 @@ import {
   getAllUserRows,
   getEnvAdminPasscode,
   getFullAdminState,
+  getPublicSyncStatus,
   getSettings,
+  getSyncConfig,
   getUserRowById,
   hashPassword,
   isAdminSetupRequired,
@@ -31,11 +35,13 @@ import {
   revokeAuthToken,
   rowToApiUser,
   sanitizeQuestionForExam,
+  saveSyncConfig,
   syncAdminFullState,
   timingSafeEqualText,
   verifyAuthToken,
   verifyPassword,
-  type DbUserRow
+  type DbUserRow,
+  type SyncImportMode
 } from './server/db.ts';
 
 interface AuthedRequest extends Request {
@@ -50,6 +56,16 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.set('trust proxy', true);
 app.use(express.json({ limit: '25mb' }));
+app.use('/api', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 
 function extractBearerToken(req: Request): string {
   const authHeader = String(req.headers.authorization || '');
@@ -660,10 +676,264 @@ app.get('/api/admin/state', requireAdmin, (_req, res) => {
 app.put('/api/admin/state', requireAdmin, (req: AuthedRequest, res) => {
   try {
     syncAdminFullState(req.body || {}, req.authUser!.id);
-    res.json({ ok: true, state: getFullAdminState() });
+    const updatedState = getFullAdminState();
+    const syncCfg = getSyncConfig();
+    if (syncCfg.autoSync && syncCfg.targetUrl && syncCfg.remoteToken) {
+      void performRemotePush(syncCfg.targetUrl, syncCfg.remoteToken, syncCfg.mode).catch(() => {});
+    }
+    res.json({ ok: true, state: updatedState });
   } catch (err: any) {
     console.error('Admin sync error:', err);
     res.status(500).json({ error: 'SYNC_FAILED', message: err?.message || 'Gagal menyimpan data ke server.' });
+  }
+});
+
+function validateRemoteSyncUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) throw new Error('URL server tujuan wajib diisi.');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Format URL server tujuan tidak valid. Awali dengan https:// atau http://');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('URL server tujuan harus menggunakan protokol https:// atau http://');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'metadata.google.internal' ||
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === '0.0.0.0'
+  ) {
+    throw new Error('Hostname tujuan tidak diizinkan.');
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function normalizeSyncMode(raw: unknown): SyncImportMode {
+  if (raw === 'full_overwrite' || raw === 'merge_results_only') return raw;
+  return 'config_and_data_keep_results';
+}
+
+async function remoteJsonFetch(url: string, init: RequestInit = {}): Promise<any> {
+  const resp = await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(15000)
+  });
+  const text = await resp.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = null;
+  }
+  if (!data) {
+    throw new Error(
+      `Server tujuan merespons HTTP ${resp.status} (bukan JSON CBT). Pastikan aplikasi di URL tujuan sudah di-deploy aktif dan dapat diakses.`
+    );
+  }
+  if (!resp.ok) {
+    const err = new Error(data?.message || `Permintaan ke server tujuan gagal (HTTP ${resp.status}).`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = resp.status;
+    err.code = data?.error;
+    throw err;
+  }
+  return data;
+}
+
+async function performRemotePush(targetUrl: string, remoteToken: string, mode: SyncImportMode) {
+  const now = new Date().toISOString();
+  try {
+    const snapshot = buildSyncSnapshot();
+    const resData = await remoteJsonFetch(`${targetUrl}/api/admin/sync/import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${remoteToken}`
+      },
+      body: JSON.stringify({ snapshot, mode })
+    });
+    const sum = resData?.summary || {};
+    const msg = `Terkirim ke server tujuan (${sum.packages ?? snapshot.packages.length} paket, ${sum.questions ?? snapshot.questions.length} soal, ${sum.students ?? 0} siswa).`;
+    saveSyncConfig({ lastSyncAt: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+    return { ok: true, syncStatus: getPublicSyncStatus(), remoteSummary: sum };
+  } catch (err: any) {
+    const msg = err?.message || 'Gagal mengirim sinkronisasi ke server tujuan.';
+    saveSyncConfig({
+      lastSyncAt: now,
+      lastSyncStatus: 'error',
+      lastSyncMessage: msg,
+      ...(err?.status === 401 ? { remoteToken: '' } : {})
+    });
+    throw err;
+  }
+}
+
+async function performRemotePull(
+  targetUrl: string,
+  remoteToken: string,
+  mode: SyncImportMode,
+  currentAdminId: string
+) {
+  const now = new Date().toISOString();
+  try {
+    const snapshot = await remoteJsonFetch(`${targetUrl}/api/admin/sync/snapshot`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${remoteToken}` }
+    });
+    const applied = applySyncSnapshot(snapshot, mode, currentAdminId);
+    const sum = applied.summary;
+    const msg = `Berhasil ditarik dari server tujuan (${sum.packages} paket, ${sum.questions} soal, ${sum.results} nilai ujian).`;
+    saveSyncConfig({ lastSyncAt: now, lastSyncStatus: 'success', lastSyncMessage: msg });
+    return { ok: true, state: getFullAdminState(), syncStatus: getPublicSyncStatus() };
+  } catch (err: any) {
+    const msg = err?.message || 'Gagal menarik data dari server tujuan.';
+    saveSyncConfig({
+      lastSyncAt: now,
+      lastSyncStatus: 'error',
+      lastSyncMessage: msg,
+      ...(err?.status === 401 ? { remoteToken: '' } : {})
+    });
+    throw err;
+  }
+}
+
+app.get('/api/admin/sync/status', requireAdmin, (_req, res) => {
+  res.json(getPublicSyncStatus());
+});
+
+app.get('/api/admin/sync/snapshot', requireAdmin, (_req, res) => {
+  res.json(buildSyncSnapshot());
+});
+
+app.post('/api/admin/sync/import', requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const snapshot = req.body?.snapshot || req.body;
+    const mode = normalizeSyncMode(req.body?.mode);
+    const result = applySyncSnapshot(snapshot, mode, req.authUser!.id);
+    saveSyncConfig({
+      lastSyncAt: new Date().toISOString(),
+      lastSyncStatus: 'success',
+      lastSyncMessage: `Snapshot diimpor (${result.summary.packages} paket, ${result.summary.questions} soal, ${result.summary.results} nilai).`
+    });
+    res.json({
+      ok: true,
+      appliedMode: result.appliedMode,
+      summary: result.summary,
+      state: getFullAdminState(),
+      syncStatus: getPublicSyncStatus()
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: 'IMPORT_FAILED', message: err?.message || 'Gagal mengimpor snapshot.' });
+  }
+});
+
+app.post('/api/admin/sync/connect', requireAdmin, async (req, res) => {
+  try {
+    const targetUrl = validateRemoteSyncUrl(req.body?.targetUrl);
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    const mode = normalizeSyncMode(req.body?.mode);
+    const autoSync = Boolean(req.body?.autoSync);
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'MISSING_CREDENTIALS', message: 'Masukkan username & kata sandi admin server tujuan.' });
+      return;
+    }
+
+    const authResp = await remoteJsonFetch(`${targetUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: username, password })
+    });
+
+    if (!authResp?.token || authResp?.user?.role !== 'admin') {
+      res.status(403).json({
+        error: 'NOT_ADMIN',
+        message: 'Akun pada server tujuan harus memiliki peran Guru / Admin.'
+      });
+      return;
+    }
+
+    saveSyncConfig({
+      targetUrl,
+      mode,
+      autoSync,
+      remoteToken: String(authResp.token),
+      remoteUsername: String(authResp.user.username || username),
+      lastSyncAt: new Date().toISOString(),
+      lastSyncStatus: 'connected',
+      lastSyncMessage: `Terhubung ke ${targetUrl} sebagai ${authResp.user.name || username}.`
+    });
+
+    res.json({ ok: true, syncStatus: getPublicSyncStatus() });
+  } catch (err: any) {
+    res.status(400).json({ error: 'CONNECT_FAILED', message: err?.message || 'Gagal menghubungkan ke server tujuan.' });
+  }
+});
+
+app.patch('/api/admin/sync/preferences', requireAdmin, (req, res) => {
+  const mode = normalizeSyncMode(req.body?.mode);
+  const autoSync = Boolean(req.body?.autoSync);
+  const rawUrl = req.body?.targetUrl;
+  let targetUrl: string | undefined;
+  if (typeof rawUrl === 'string' && rawUrl.trim()) {
+    try {
+      targetUrl = validateRemoteSyncUrl(rawUrl);
+    } catch (err: any) {
+      res.status(400).json({ error: 'INVALID_URL', message: err?.message || 'URL tidak valid.' });
+      return;
+    }
+  } else if (rawUrl === '') {
+    targetUrl = '';
+  }
+  saveSyncConfig({ mode, autoSync, ...(targetUrl !== undefined ? { targetUrl } : {}) });
+  res.json({ ok: true, syncStatus: getPublicSyncStatus() });
+});
+
+app.post('/api/admin/sync/disconnect', requireAdmin, (_req, res) => {
+  saveSyncConfig({
+    remoteToken: '',
+    remoteUsername: '',
+    autoSync: false,
+    lastSyncStatus: 'disconnected',
+    lastSyncMessage: 'Koneksi sinkronisasi jarak jauh diputus.'
+  });
+  res.json({ ok: true, syncStatus: getPublicSyncStatus() });
+});
+
+app.post('/api/admin/sync/push', requireAdmin, async (req, res) => {
+  try {
+    const cfg = getSyncConfig();
+    if (!cfg.targetUrl || !cfg.remoteToken) {
+      res.status(400).json({ error: 'NOT_CONNECTED', message: 'Hubungkan server tujuan terlebih dahulu.' });
+      return;
+    }
+    const mode = req.body?.mode ? normalizeSyncMode(req.body.mode) : cfg.mode;
+    const out = await performRemotePush(cfg.targetUrl, cfg.remoteToken, mode);
+    res.json(out);
+  } catch (err: any) {
+    res.status(400).json({ error: 'PUSH_FAILED', message: err?.message || 'Gagal mengirim data ke server tujuan.' });
+  }
+});
+
+app.post('/api/admin/sync/pull', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const cfg = getSyncConfig();
+    if (!cfg.targetUrl || !cfg.remoteToken) {
+      res.status(400).json({ error: 'NOT_CONNECTED', message: 'Hubungkan server tujuan terlebih dahulu.' });
+      return;
+    }
+    const mode = req.body?.mode ? normalizeSyncMode(req.body.mode) : cfg.mode;
+    const out = await performRemotePull(cfg.targetUrl, cfg.remoteToken, mode, req.authUser!.id);
+    res.json(out);
+  } catch (err: any) {
+    res.status(400).json({ error: 'PULL_FAILED', message: err?.message || 'Gagal menarik data dari server tujuan.' });
   }
 });
 
@@ -889,6 +1159,7 @@ async function startServer() {
     app.get('*', (_req, res) => {
       const indexHtmlPath = path.resolve(distDir, 'index.html');
       if (fs.existsSync(indexHtmlPath)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexHtmlPath);
       } else {
         res.status(404).send('Build output not found. Run npm run build first.');

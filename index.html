@@ -345,12 +345,12 @@
               id: 'adm_1',
               role: 'admin',
               username: 'admin',
-              password: '123',
+              password: '',
               name: 'Prof. Ratna Kusuma, M.Kom.',
               nis: '-',
               nisn: '-',
               className: 'Koordinator CBT',
-              category: 'Admin',
+              category: 'Koordinator CBT',
               extraTimePct: 0,
               assignedPackages: []
             },
@@ -849,6 +849,7 @@
         accountClassFilter: 'ALL',
         accountSearch: '',
         accountSelectedIds: [],
+        syncStatus: null,
         lastSeenBroadcastId: localStorage.getItem('cbt_last_broadcast_id') || ''
       };
 
@@ -857,7 +858,871 @@
       let liveSyncInterval = null;
       let lastViolationTs = 0;
 
+      const REMOTE_API_KEY = 'cbt_remote_api_url';
+      const STANDALONE_SYNC_KEY = 'cbt_standalone_sync_cfg_v1';
+      let backendMode = 'auto'; // 'auto' | 'server' | 'standalone'
+      const localTokenMap = {};
+
+      (function parseApiParamFromUrl() {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const apiParam = (params.get('api') || params.get('server') || '').trim();
+          if (apiParam) {
+            if (apiParam.toLowerCase() === 'local' || apiParam.toLowerCase() === 'offline') {
+              localStorage.removeItem(REMOTE_API_KEY);
+            } else if (/^https?:\/\//i.test(apiParam)) {
+              localStorage.setItem(REMOTE_API_KEY, apiParam.replace(/\/+$/, ''));
+            }
+          }
+        } catch (e) {}
+      })();
+
+      function getRemoteApiBase() {
+        try {
+          return String(localStorage.getItem(REMOTE_API_KEY) || '').trim().replace(/\/+$/, '');
+        } catch {
+          return '';
+        }
+      }
+
+      function resolveApiUrl(url) {
+        const base = getRemoteApiBase();
+        if (base && typeof url === 'string' && url.startsWith('/api')) {
+          return `${base}${url}`;
+        }
+        return url;
+      }
+
+      async function probeBackendHealth() {
+        const base = getRemoteApiBase();
+        if (!base && window.location.protocol === 'file:') {
+          backendMode = 'standalone';
+          return;
+        }
+        try {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+          const res = await fetch(resolveApiUrl('/api/health'), {
+            method: 'GET',
+            signal: ctrl ? ctrl.signal : undefined
+          });
+          if (timer) clearTimeout(timer);
+          const txt = await res.text();
+          let data = null;
+          try { data = txt ? JSON.parse(txt) : null; } catch { data = null; }
+          if (res.ok && data && data.ok === true) {
+            backendMode = 'server';
+            return;
+          }
+        } catch (e) {}
+        backendMode = base ? 'server' : 'standalone';
+      }
+
+      async function hashLocalPassword(plain) {
+        const raw = String(plain || '');
+        try {
+          if (window.crypto && window.crypto.subtle && typeof TextEncoder !== 'undefined') {
+            const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(`cbt_v1:${raw}`));
+            return 'sha256:' + Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+          }
+        } catch (e) {}
+        let h1 = 0x811c9dc5;
+        let h2 = 0x12345678;
+        const s = `cbt_v1:${raw}`;
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i);
+          h1 ^= c;
+          h1 = Math.imul(h1, 0x01000193);
+          h2 = (Math.imul(h2, 31) + c) | 0;
+        }
+        return `fnv:${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+      }
+
+      async function verifyLocalPassword(plain, storedHash, legacyPlain) {
+        const pw = String(plain || '');
+        if (!pw) return false;
+        if (storedHash) {
+          const hashed = await hashLocalPassword(pw);
+          if (hashed === storedHash) return true;
+        }
+        if (legacyPlain && legacyPlain !== '••••••' && pw === legacyPlain) return true;
+        return false;
+      }
+
+      function loadStandaloneDb() {
+        const seed = createSeedData();
+        let parsed = null;
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) parsed = normalizeLocalSeedCompatibility(JSON.parse(raw));
+        } catch (e) {}
+        if (!parsed || typeof parsed !== 'object') {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+          return seed;
+        }
+        const merged = {
+          settings: { ...seed.settings, ...(parsed.settings || {}) },
+          users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : seed.users,
+          packages: Array.isArray(parsed.packages) ? parsed.packages : seed.packages,
+          questions: Array.isArray(parsed.questions) ? parsed.questions : seed.questions,
+          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+          results: Array.isArray(parsed.results) ? parsed.results : [],
+          broadcasts: Array.isArray(parsed.broadcasts) ? parsed.broadcasts : []
+        };
+        const adm = merged.users.find(u => u.id === 'adm_1');
+        if (adm && adm.category === 'Admin' && adm.className === 'Koordinator CBT') {
+          adm.category = 'Koordinator CBT';
+        }
+        return merged;
+      }
+
+      function saveStandaloneDb(dbObj) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(dbObj));
+      }
+
+      function sanitizeLocalUser(u) {
+        if (!u) return null;
+        const clone = Object.assign({}, u);
+        delete clone.passwordHash;
+        if (clone.role === 'admin') {
+          clone.password = '••••••';
+        } else {
+          const disp = clone.pin || (clone.password && clone.password !== '••••••' ? clone.password : clone.nisn) || '';
+          clone.pin = disp;
+          clone.password = disp;
+        }
+        return clone;
+      }
+
+      function sanitizeLocalStateForAdmin(dbObj) {
+        return {
+          settings: Object.assign({}, dbObj.settings),
+          users: (dbObj.users || []).map(sanitizeLocalUser),
+          packages: JSON.parse(JSON.stringify(dbObj.packages || [])),
+          questions: JSON.parse(JSON.stringify(dbObj.questions || [])),
+          sessions: JSON.parse(JSON.stringify(dbObj.sessions || [])),
+          results: JSON.parse(JSON.stringify(dbObj.results || [])),
+          broadcasts: JSON.parse(JSON.stringify(dbObj.broadcasts || []))
+        };
+      }
+
+      function loadStandaloneSyncCfg() {
+        try {
+          const raw = localStorage.getItem(STANDALONE_SYNC_KEY);
+          return raw ? JSON.parse(raw) : {};
+        } catch {
+          return {};
+        }
+      }
+
+      function saveStandaloneSyncCfg(patch) {
+        const next = Object.assign({
+          targetUrl: '',
+          mode: 'config_and_data_keep_results',
+          autoSync: false,
+          remoteToken: '',
+          remoteUsername: '',
+          lastSyncAt: '',
+          lastSyncStatus: '',
+          lastSyncMessage: ''
+        }, loadStandaloneSyncCfg(), patch || {});
+        localStorage.setItem(STANDALONE_SYNC_KEY, JSON.stringify(next));
+        return next;
+      }
+
+      function buildLocalSyncStatus(dbObj) {
+        const cfg = loadStandaloneSyncCfg();
+        const pkgs = dbObj.packages || [];
+        const qs = dbObj.questions || [];
+        const readyPackages = pkgs.filter(p => p.launched !== false && qs.some(q => q.packageId === p.id)).length;
+        return {
+          targetUrl: cfg.targetUrl || '',
+          mode: cfg.mode || 'config_and_data_keep_results',
+          autoSync: Boolean(cfg.autoSync),
+          connected: Boolean(cfg.remoteToken && cfg.targetUrl),
+          remoteUsername: cfg.remoteUsername || '',
+          lastSyncAt: cfg.lastSyncAt || '',
+          lastSyncStatus: cfg.lastSyncStatus || '',
+          lastSyncMessage: cfg.lastSyncMessage || '',
+          summary: {
+            students: (dbObj.users || []).filter(u => u.role === 'student').length,
+            admins: (dbObj.users || []).filter(u => u.role === 'admin').length,
+            packages: pkgs.length,
+            readyPackages,
+            draftPackages: Math.max(0, pkgs.length - readyPackages),
+            questions: qs.length,
+            results: (dbObj.results || []).length,
+            sessions: (dbObj.sessions || []).length,
+            broadcasts: (dbObj.broadcasts || []).length
+          }
+        };
+      }
+
+      function makeLocalApiError(status, code, message) {
+        const err = new Error(message);
+        err.code = code;
+        err.status = status;
+        return err;
+      }
+
+      async function localApiRouter(url, options = {}) {
+        const method = String(options.method || 'GET').toUpperCase();
+        const path = String(url || '').split('?')[0];
+        let body = {};
+        if (options.body && typeof options.body === 'string') {
+          try { body = JSON.parse(options.body); } catch { body = {}; }
+        } else if (options.body && typeof options.body === 'object') {
+          body = options.body;
+        }
+        const dbObj = loadStandaloneDb();
+        const getAuthUserFromLocal = () => {
+          const authHdr = (options.headers && (options.headers.Authorization || options.headers.authorization)) || '';
+          const tok = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : authToken;
+          const uidMatch = tok && localTokenMap[tok] ? localTokenMap[tok] : (tok && tok.startsWith('local_') ? tok.slice(6) : null);
+          if (!uidMatch) return null;
+          return dbObj.users.find(u => u.id === uidMatch) || null;
+        };
+        const requireLocalAdmin = () => {
+          const u = getAuthUserFromLocal();
+          if (!u) throw makeLocalApiError(401, 'UNAUTHORIZED', 'Sesi berakhir. Silakan masuk kembali.');
+          if (u.role !== 'admin') throw makeLocalApiError(403, 'FORBIDDEN', 'Khusus Guru / Admin.');
+          return u;
+        };
+        const requireLocalStudent = () => {
+          const u = getAuthUserFromLocal();
+          if (!u) throw makeLocalApiError(401, 'UNAUTHORIZED', 'Sesi berakhir. Silakan masuk kembali.');
+          if (u.role !== 'student') throw makeLocalApiError(403, 'FORBIDDEN', 'Khusus peserta ujian.');
+          return u;
+        };
+
+        if (path === '/api/health') {
+          return { ok: true, mode: 'standalone' };
+        }
+
+        if (path === '/api/public/bootstrap') {
+          const s = dbObj.settings || {};
+          const adm = dbObj.users.find(u => u.id === 'adm_1');
+          const adminSetupRequired = !adm || (!adm.passwordHash && (!adm.password || adm.password === '••••••'));
+          const showDemoLogin = Boolean(s.showDemoLogin);
+          const demoIds = new Set(['stu_1', 'stu_2', 'stu_3']);
+          const demoStudents = showDemoLogin
+            ? dbObj.users
+                .filter(u => u.role === 'student' && demoIds.has(u.id) && (u.statusSiswa || 'Aktif').toLowerCase() === 'aktif')
+                .map(u => ({
+                  id: u.id,
+                  name: u.name,
+                  nis: u.nis,
+                  className: u.className,
+                  category: u.category,
+                  extraTimePct: Number(u.extraTimePct) || 0
+                }))
+            : [];
+          return {
+            settings: {
+              schoolName: s.schoolName,
+              academicYear: s.academicYear,
+              schoolAddress: s.schoolAddress,
+              principalName: s.principalName,
+              principalNip: s.principalNip,
+              coordinatorName: s.coordinatorName,
+              siteTitle: s.siteTitle,
+              siteIcon: s.siteIcon,
+              faviconUrl: s.faviconUrl,
+              showDemoLogin
+            },
+            adminSetupRequired,
+            demoStudents
+          };
+        }
+
+        if (path === '/api/auth/claim-admin' && method === 'POST') {
+          const pw = String(body.password || '').trim();
+          if (pw.length < 3) throw makeLocalApiError(400, 'INVALID_PASSWORD', 'Kata sandi admin minimal 3 karakter.');
+          const adm = dbObj.users.find(u => u.id === 'adm_1');
+          if (!adm) throw makeLocalApiError(404, 'ADMIN_NOT_FOUND', 'Akun admin utama tidak ditemukan.');
+          if (adm.passwordHash || (adm.password && adm.password !== '••••••')) {
+            throw makeLocalApiError(409, 'ALREADY_CLAIMED', 'Sandi admin sudah diatur. Gunakan form login.');
+          }
+          adm.passwordHash = await hashLocalPassword(pw);
+          adm.password = '••••••';
+          saveStandaloneDb(dbObj);
+          const tok = `local_${adm.id}`;
+          localTokenMap[tok] = adm.id;
+          return { token: tok, user: sanitizeLocalUser(adm) };
+        }
+
+        if (path === '/api/auth/login' && method === 'POST') {
+          const identifier = String(body.identifier || '').trim().toLowerCase();
+          const password = String(body.password || '');
+          if (!identifier || !password) {
+            throw makeLocalApiError(400, 'MISSING_CREDENTIALS', 'Masukkan NIS / Username dan kata sandi terlebih dahulu.');
+          }
+          const candidates = dbObj.users.filter(u => {
+            const uname = String(u.username || '').toLowerCase();
+            const nis = String(u.nis || '').toLowerCase();
+            const nisn = String(u.nisn || '').toLowerCase();
+            return uname === identifier || (u.role === 'student' && nis && nis !== '-' && nis === identifier) || (u.role === 'student' && nisn && nisn !== '-' && nisn === identifier);
+          });
+          if (candidates.length === 0) {
+            throw makeLocalApiError(401, 'INVALID_CREDENTIALS', 'Identitas atau kata sandi tidak valid.');
+          }
+          let matched = null;
+          let setupNeeded = false;
+          let inactiveStu = false;
+          for (const u of candidates) {
+            if (u.id === 'adm_1') {
+              if (!u.passwordHash && (!u.password || u.password === '••••••')) {
+                setupNeeded = true;
+              } else if (await verifyLocalPassword(password, u.passwordHash, u.password)) {
+                if (!u.passwordHash) {
+                  u.passwordHash = await hashLocalPassword(password);
+                  u.password = '••••••';
+                  saveStandaloneDb(dbObj);
+                }
+                matched = u;
+                break;
+              }
+            } else if (u.role === 'admin') {
+              if (await verifyLocalPassword(password, u.passwordHash, u.password)) {
+                matched = u;
+                break;
+              }
+            } else {
+              if (String(u.statusSiswa || 'Aktif').trim().toLowerCase() !== 'aktif') {
+                inactiveStu = true;
+                continue;
+              }
+              if (
+                (await verifyLocalPassword(password, u.passwordHash, u.password)) ||
+                (u.pin && password === u.pin) ||
+                (u.nisn && password === u.nisn && !u.passwordHash)
+              ) {
+                matched = u;
+                break;
+              }
+            }
+          }
+          if (setupNeeded && !matched) {
+            throw makeLocalApiError(403, 'ADMIN_SETUP_REQUIRED', 'Sandi admin belum diatur. Silakan atur sandi admin pertama kali.');
+          }
+          if (inactiveStu && !matched) {
+            throw makeLocalApiError(403, 'ACCOUNT_INACTIVE', 'Akun siswa sedang tidak aktif. Hubungi Koordinator CBT.');
+          }
+          if (!matched) {
+            throw makeLocalApiError(401, 'INVALID_CREDENTIALS', 'Identitas atau kata sandi tidak valid. Periksa NIS/Username dan NISN/Sandi Anda.');
+          }
+          const tok = `local_${matched.id}`;
+          localTokenMap[tok] = matched.id;
+          return { token: tok, user: sanitizeLocalUser(matched) };
+        }
+
+        if (path === '/api/auth/demo-student' && method === 'POST') {
+          if (!dbObj.settings.showDemoLogin) {
+            throw makeLocalApiError(403, 'DEMO_DISABLED', 'Akses Cepat Demo dinonaktifkan.');
+          }
+          const stu = dbObj.users.find(u => u.id === body.studentId && u.role === 'student');
+          if (!stu) throw makeLocalApiError(404, 'DEMO_NOT_FOUND', 'Akun demo siswa tidak ditemukan.');
+          const tok = `local_${stu.id}`;
+          localTokenMap[tok] = stu.id;
+          return { token: tok, user: sanitizeLocalUser(stu) };
+        }
+
+        if (path === '/api/auth/logout') {
+          return { ok: true };
+        }
+
+        if (path === '/api/admin/state' && method === 'GET') {
+          requireLocalAdmin();
+          return sanitizeLocalStateForAdmin(dbObj);
+        }
+
+        if (path === '/api/admin/state' && method === 'PUT') {
+          const me = requireLocalAdmin();
+          const prevAdm = dbObj.users.find(u => u.id === 'adm_1');
+          const prevCoord = String((dbObj.settings && dbObj.settings.coordinatorName) || '');
+          const nextSettings = body.settings ? Object.assign({}, dbObj.settings, body.settings) : dbObj.settings;
+          const incomingUsers = Array.isArray(body.users) ? body.users : dbObj.users;
+          const prevById = new Map(dbObj.users.map(u => [u.id, u]));
+
+          const nextAdm = incomingUsers.find(u => u && u.id === 'adm_1');
+          if (nextAdm && prevAdm) {
+            const cName = String(nextSettings.coordinatorName || '').trim();
+            const aName = String(nextAdm.name || '').trim();
+            const coordChanged = cName && cName !== prevCoord;
+            const admChanged = aName && aName !== prevAdm.name;
+            if (admChanged && !coordChanged) nextSettings.coordinatorName = aName;
+            else if (coordChanged && !admChanged) nextAdm.name = cName;
+          }
+
+          const processedUsers = [];
+          for (const u of incomingUsers) {
+            if (!u || !u.id) continue;
+            const prev = prevById.get(u.id);
+            const copy = Object.assign({}, u);
+            if (prev && prev.passwordHash) copy.passwordHash = prev.passwordHash;
+            const explicitPw = typeof copy.newPassword === 'string' && copy.newPassword.trim()
+              ? copy.newPassword.trim()
+              : (typeof copy.password === 'string' && copy.password.trim() && copy.password.trim() !== '••••••' ? copy.password.trim() : '');
+            if (u.id === 'adm_1' && !copy.newPassword) {
+              if (prev && prev.passwordHash) copy.passwordHash = prev.passwordHash;
+              copy.password = '••••••';
+            } else if (explicitPw) {
+              copy.passwordHash = await hashLocalPassword(explicitPw);
+              if (copy.role === 'student') {
+                copy.pin = String(copy.pin || explicitPw);
+                copy.password = copy.pin;
+              } else {
+                copy.password = '••••••';
+              }
+            }
+            delete copy.newPassword;
+            processedUsers.push(copy);
+          }
+
+          dbObj.settings = nextSettings;
+          dbObj.users = processedUsers.filter(u => u.id !== 'adm_1').length >= 0 ? processedUsers : dbObj.users;
+          if (!dbObj.users.some(u => u.id === me.id)) dbObj.users.unshift(me);
+          if (Array.isArray(body.packages)) dbObj.packages = body.packages;
+          if (Array.isArray(body.questions)) dbObj.questions = body.questions;
+          if (Array.isArray(body.sessions)) dbObj.sessions = body.sessions;
+          if (Array.isArray(body.results)) dbObj.results = body.results;
+          if (Array.isArray(body.broadcasts)) dbObj.broadcasts = body.broadcasts;
+          saveStandaloneDb(dbObj);
+          return { ok: true, state: sanitizeLocalStateForAdmin(dbObj) };
+        }
+
+        const pwMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/password$/);
+        if (pwMatch && method === 'POST') {
+          requireLocalAdmin();
+          const uidTarget = decodeURIComponent(pwMatch[1]);
+          const newPw = String(body.password || '').trim();
+          if (!newPw) throw makeLocalApiError(400, 'INVALID_PASSWORD', 'Kata sandi baru tidak boleh kosong.');
+          const target = dbObj.users.find(u => u.id === uidTarget);
+          if (!target) throw makeLocalApiError(404, 'USER_NOT_FOUND', 'Akun tidak ditemukan.');
+          target.passwordHash = await hashLocalPassword(newPw);
+          if (target.role === 'student') {
+            target.pin = newPw;
+            target.password = newPw;
+          } else {
+            target.password = '••••••';
+          }
+          saveStandaloneDb(dbObj);
+          return { ok: true, user: sanitizeLocalUser(target) };
+        }
+
+        if (path === '/api/admin/students/activate-nis-nisn' && method === 'POST') {
+          requireLocalAdmin();
+          const targetIds = Array.isArray(body.studentIds) && body.studentIds.length > 0 ? new Set(body.studentIds) : null;
+          let updatedCount = 0;
+          for (const u of dbObj.users) {
+            if (u.role !== 'student') continue;
+            if (targetIds && !targetIds.has(u.id)) continue;
+            if (!u.nis) continue;
+            const pw = u.nisn || u.nis;
+            u.username = u.nis;
+            u.pin = pw;
+            u.password = pw;
+            u.passwordHash = await hashLocalPassword(pw);
+            u.statusSiswa = 'Aktif';
+            updatedCount++;
+          }
+          saveStandaloneDb(dbObj);
+          return { ok: true, updatedCount, users: dbObj.users.map(sanitizeLocalUser) };
+        }
+
+        if (path === '/api/admin/reset-demo' && method === 'POST') {
+          requireLocalAdmin();
+          const prevAdm = dbObj.users.find(u => u.id === 'adm_1');
+          const fresh = createSeedData();
+          if (prevAdm && prevAdm.passwordHash) {
+            const newAdm = fresh.users.find(u => u.id === 'adm_1');
+            if (newAdm) {
+              newAdm.passwordHash = prevAdm.passwordHash;
+              newAdm.password = '••••••';
+            }
+          }
+          saveStandaloneDb(fresh);
+          return { ok: true, state: sanitizeLocalStateForAdmin(fresh) };
+        }
+
+        if (path === '/api/admin/sync/status' && method === 'GET') {
+          requireLocalAdmin();
+          return buildLocalSyncStatus(dbObj);
+        }
+
+        if (path === '/api/admin/sync/snapshot' && method === 'GET') {
+          requireLocalAdmin();
+          return {
+            version: 1,
+            exportedAt: new Date().toISOString(),
+            ...sanitizeLocalStateForAdmin(dbObj)
+          };
+        }
+
+        if (path === '/api/admin/sync/import' && method === 'POST') {
+          const me = requireLocalAdmin();
+          const snap = body.snapshot || body;
+          const mode = body.mode || 'config_and_data_keep_results';
+          if (!snap || typeof snap !== 'object') throw makeLocalApiError(400, 'INVALID_SNAPSHOT', 'Format snapshot tidak valid.');
+
+          if (mode === 'merge_results_only') {
+            const resMap = new Map((dbObj.results || []).map(r => [`${r.studentId}::${r.packageId}`, r]));
+            (snap.results || []).forEach(r => {
+              if (!r || !r.id) return;
+              const k = `${r.studentId}::${r.packageId}`;
+              const prev = resMap.get(k);
+              if (!prev || new Date(r.submittedAt || 0) >= new Date(prev.submittedAt || 0)) resMap.set(k, r);
+            });
+            const sessMap = new Map((dbObj.sessions || []).map(s => [`${s.studentId}::${s.packageId}`, s]));
+            (snap.sessions || []).forEach(s => {
+              if (!s || !s.id) return;
+              const k = `${s.studentId}::${s.packageId}`;
+              const prev = sessMap.get(k);
+              if (!prev || new Date(s.updatedAt || 0) >= new Date(prev.updatedAt || 0)) sessMap.set(k, s);
+            });
+            dbObj.results = Array.from(resMap.values());
+            dbObj.sessions = Array.from(sessMap.values());
+          } else {
+            const prevAdm = dbObj.users.find(u => u.id === 'adm_1');
+            const prevUsersById = new Map(dbObj.users.map(u => [u.id, u]));
+            if (snap.settings) dbObj.settings = Object.assign({}, dbObj.settings, snap.settings);
+            if (Array.isArray(snap.users)) {
+              dbObj.users = snap.users.map(u => {
+                const copy = Object.assign({}, u);
+                const prev = prevUsersById.get(u.id);
+                if (u.id === 'adm_1' && prevAdm && prevAdm.passwordHash) {
+                  copy.passwordHash = prevAdm.passwordHash;
+                } else if (prev && prev.passwordHash) {
+                  copy.passwordHash = prev.passwordHash;
+                }
+                return copy;
+              });
+              if (!dbObj.users.some(u => u.id === me.id)) dbObj.users.unshift(me);
+            }
+            if (Array.isArray(snap.packages)) dbObj.packages = snap.packages;
+            if (Array.isArray(snap.questions)) dbObj.questions = snap.questions;
+            if (Array.isArray(snap.broadcasts)) dbObj.broadcasts = snap.broadcasts;
+            if (mode === 'full_overwrite') {
+              dbObj.results = Array.isArray(snap.results) ? snap.results : [];
+              dbObj.sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+            } else {
+              const resMap = new Map((dbObj.results || []).map(r => [`${r.studentId}::${r.packageId}`, r]));
+              (snap.results || []).forEach(r => {
+                if (!r || !r.id) return;
+                const k = `${r.studentId}::${r.packageId}`;
+                if (!resMap.has(k)) resMap.set(k, r);
+              });
+              const sessMap = new Map((dbObj.sessions || []).map(s => [`${s.studentId}::${s.packageId}`, s]));
+              (snap.sessions || []).forEach(s => {
+                if (!s || !s.id) return;
+                const k = `${s.studentId}::${s.packageId}`;
+                if (!sessMap.has(k)) sessMap.set(k, s);
+              });
+              dbObj.results = Array.from(resMap.values());
+              dbObj.sessions = Array.from(sessMap.values());
+            }
+          }
+          saveStandaloneDb(dbObj);
+          saveStandaloneSyncCfg({
+            lastSyncAt: new Date().toISOString(),
+            lastSyncStatus: 'success',
+            lastSyncMessage: `Snapshot berhasil diterapkan (${dbObj.packages.length} paket, ${dbObj.questions.length} soal).`
+          });
+          const syncStatus = buildLocalSyncStatus(dbObj);
+          return { ok: true, appliedMode: mode, summary: syncStatus.summary, state: sanitizeLocalStateForAdmin(dbObj), syncStatus };
+        }
+
+        if (path === '/api/admin/sync/preferences' && method === 'PATCH') {
+          requireLocalAdmin();
+          saveStandaloneSyncCfg({
+            targetUrl: typeof body.targetUrl === 'string' ? body.targetUrl.trim().replace(/\/+$/, '') : undefined,
+            mode: body.mode || 'config_and_data_keep_results',
+            autoSync: Boolean(body.autoSync)
+          });
+          return { ok: true, syncStatus: buildLocalSyncStatus(dbObj) };
+        }
+
+        if (path === '/api/admin/sync/disconnect' && method === 'POST') {
+          requireLocalAdmin();
+          saveStandaloneSyncCfg({ remoteToken: '', remoteUsername: '', autoSync: false, lastSyncStatus: 'disconnected', lastSyncMessage: 'Koneksi diputus.' });
+          return { ok: true, syncStatus: buildLocalSyncStatus(dbObj) };
+        }
+
+        if (path === '/api/admin/sync/connect' && method === 'POST') {
+          requireLocalAdmin();
+          const targetUrl = String(body.targetUrl || '').trim().replace(/\/+$/, '');
+          const username = String(body.username || '').trim();
+          const password = String(body.password || '');
+          if (!/^https?:\/\//i.test(targetUrl)) throw makeLocalApiError(400, 'INVALID_URL', 'URL server tujuan harus diawali https:// atau http://');
+          const r = await fetch(`${targetUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identifier: username, password })
+          });
+          const data = await r.json().catch(() => null);
+          if (!r.ok || !data || !data.token || data.user?.role !== 'admin') {
+            throw makeLocalApiError(400, 'CONNECT_FAILED', (data && data.message) || 'Gagal login admin ke server tujuan.');
+          }
+          saveStandaloneSyncCfg({
+            targetUrl,
+            mode: body.mode || 'config_and_data_keep_results',
+            autoSync: Boolean(body.autoSync),
+            remoteToken: data.token,
+            remoteUsername: data.user.username || username,
+            lastSyncAt: new Date().toISOString(),
+            lastSyncStatus: 'connected',
+            lastSyncMessage: `Terhubung ke ${targetUrl}`
+          });
+          return { ok: true, syncStatus: buildLocalSyncStatus(dbObj) };
+        }
+
+        if (path === '/api/admin/sync/push' && method === 'POST') {
+          requireLocalAdmin();
+          const cfg = loadStandaloneSyncCfg();
+          if (!cfg.targetUrl || !cfg.remoteToken) throw makeLocalApiError(400, 'NOT_CONNECTED', 'Hubungkan server tujuan terlebih dahulu.');
+          const snapshot = { version: 1, exportedAt: new Date().toISOString(), ...sanitizeLocalStateForAdmin(dbObj) };
+          const r = await fetch(`${cfg.targetUrl}/api/admin/sync/import`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.remoteToken}` },
+            body: JSON.stringify({ snapshot, mode: body.mode || cfg.mode })
+          });
+          const data = await r.json().catch(() => null);
+          if (!r.ok || !data) throw makeLocalApiError(400, 'PUSH_FAILED', (data && data.message) || 'Gagal mengirim data ke server tujuan.');
+          saveStandaloneSyncCfg({ lastSyncAt: new Date().toISOString(), lastSyncStatus: 'success', lastSyncMessage: 'Berhasil mengirim data ke server tujuan.' });
+          return { ok: true, syncStatus: buildLocalSyncStatus(dbObj) };
+        }
+
+        if (path === '/api/admin/sync/pull' && method === 'POST') {
+          requireLocalAdmin();
+          const cfg = loadStandaloneSyncCfg();
+          if (!cfg.targetUrl || !cfg.remoteToken) throw makeLocalApiError(400, 'NOT_CONNECTED', 'Hubungkan server tujuan terlebih dahulu.');
+          const r = await fetch(`${cfg.targetUrl}/api/admin/sync/snapshot`, {
+            headers: { Authorization: `Bearer ${cfg.remoteToken}` }
+          });
+          const snap = await r.json().catch(() => null);
+          if (!r.ok || !snap) throw makeLocalApiError(400, 'PULL_FAILED', (snap && snap.message) || 'Gagal menarik snapshot dari server tujuan.');
+          return await localApiRouter('/api/admin/sync/import', {
+            method: 'POST',
+            headers: options.headers,
+            body: JSON.stringify({ snapshot: snap, mode: body.mode || cfg.mode })
+          });
+        }
+
+        if (path === '/api/student/portal' && method === 'GET') {
+          const me = sanitizeLocalUser(requireLocalStudent());
+          const s = dbObj.settings || {};
+          const prevState = state;
+          state = dbObj;
+          const targetedPackages = (dbObj.packages || [])
+            .filter(pkg => pkg.launched !== false && isStudentTargetedByPackage(pkg, me))
+            .map(pkg => {
+              const qs = (dbObj.questions || []).filter(q => q.packageId === pkg.id && isQuestionVisibleToStudent(q, me));
+              return {
+                id: pkg.id,
+                title: pkg.title,
+                category: pkg.category,
+                duration: pkg.timerMode === 'schedule' ? getPackageWindowMinutes(pkg) : pkg.duration,
+                timerMode: pkg.timerMode === 'schedule' ? 'schedule' : 'duration',
+                description: pkg.description,
+                tokenMode: pkg.tokenMode || 'global',
+                startTime: pkg.startTime || '00:00',
+                endTime: pkg.endTime || '23:59',
+                launched: pkg.launched !== false,
+                showKey: pkg.showKey,
+                questionCount: qs.length
+              };
+            });
+          const mySessions = (dbObj.sessions || []).filter(sess => sess.studentId === me.id);
+          const myResults = (dbObj.results || []).filter(res => res.studentId === me.id);
+          const broadcasts = (dbObj.broadcasts || []).filter(b => b.targetId === 'ALL' || b.targetId === me.id);
+          const reviewQuestionsByPackage = {};
+          myResults.forEach(r => {
+            const pkg = (dbObj.packages || []).find(p => p.id === r.packageId);
+            if (pkg && isPackageKeyVisible(pkg)) {
+              reviewQuestionsByPackage[r.packageId] = (dbObj.questions || []).filter(q => q.packageId === r.packageId && isQuestionVisibleToStudent(q, me));
+            }
+          });
+          state = prevState;
+          return {
+            me,
+            settings: s,
+            packages: targetedPackages,
+            sessions: mySessions,
+            results: myResults,
+            broadcasts,
+            reviewQuestionsByPackage
+          };
+        }
+
+        if (path === '/api/student/exam/start' && method === 'POST') {
+          const me = requireLocalStudent();
+          if ((me.statusSiswa || 'Aktif').toLowerCase() !== 'aktif') {
+            throw makeLocalApiError(403, 'ACCOUNT_INACTIVE', 'Akun siswa tidak aktif.');
+          }
+          const packageId = String(body.packageId || '').trim();
+          const inputToken = String(body.token || '').trim().toUpperCase();
+          const pkg = (dbObj.packages || []).find(p => p.id === packageId);
+          const prevState = state;
+          state = dbObj;
+          const targeted = pkg && pkg.launched !== false && isStudentTargetedByPackage(pkg, me);
+          if (!targeted) {
+            state = prevState;
+            throw makeLocalApiError(404, 'PACKAGE_NOT_FOUND', 'Paket ujian tidak tersedia untuk akun Anda.');
+          }
+          const existingSess = (dbObj.sessions || []).find(s => s.studentId === me.id && s.packageId === pkg.id);
+          const isSched = pkg.timerMode === 'schedule';
+          const schedRem = isSched ? computeScheduleRemainingSeconds(pkg, Number(me.extraTimePct) || 0) : 0;
+          if (isSched) {
+            const canResumeExtra = Boolean(existingSess) && schedRem > 0;
+            if ((!isScheduleOpen(pkg) && !canResumeExtra) || schedRem <= 0) {
+              state = prevState;
+              throw makeLocalApiError(400, 'SCHEDULE_CLOSED', `Jadwal paket ini aktif pada pukul ${pkg.startTime || '00:00'} – ${pkg.endTime || '23:59'}.`);
+            }
+          } else if (!isScheduleOpen(pkg)) {
+            state = prevState;
+            throw makeLocalApiError(400, 'SCHEDULE_CLOSED', `Jadwal paket ini hanya aktif pada pukul ${pkg.startTime || '00:00'} – ${pkg.endTime || '23:59'}.`);
+          }
+          const expectedToken = String(pkg.tokenMode === 'custom' ? pkg.customToken : dbObj.settings.globalToken).trim().toUpperCase();
+          if (inputToken !== expectedToken) {
+            state = prevState;
+            throw makeLocalApiError(400, 'INVALID_TOKEN', 'Token ujian tidak cocok. Periksa kembali token dari pengawas.');
+          }
+          if ((dbObj.results || []).some(r => r.studentId === me.id && r.packageId === pkg.id)) {
+            state = prevState;
+            throw makeLocalApiError(409, 'ALREADY_SUBMITTED', 'Anda sudah mengumpulkan paket ujian ini.');
+          }
+          const rawQuestions = (dbObj.questions || []).filter(q => q.packageId === pkg.id && isQuestionVisibleToStudent(q, me));
+          if (rawQuestions.length === 0) {
+            state = prevState;
+            throw makeLocalApiError(400, 'EMPTY_PACKAGE', 'Paket ujian belum memiliki butir soal yang aktif.');
+          }
+          const sanitizedQuestions = rawQuestions.map(q => {
+            const c = JSON.parse(JSON.stringify(q));
+            delete c.answer;
+            delete c.explanation;
+            if (Array.isArray(c.statements)) {
+              c.statements = c.statements.map(st => ({ text: st.text, image: st.image || '' }));
+            }
+            return c;
+          });
+          const baseMin = isSched ? getPackageWindowMinutes(pkg) : Number(pkg.duration || 40);
+          const effectiveMinutes = isSched ? Math.max(1, Math.ceil(schedRem / 60)) : calcEffectiveDuration(baseMin, me.extraTimePct);
+          const initialRem = isSched
+            ? (existingSess && typeof existingSess.remainingSeconds === 'number' && existingSess.remainingSeconds > 0 ? Math.min(existingSess.remainingSeconds, schedRem) : schedRem)
+            : (existingSess && typeof existingSess.remainingSeconds === 'number' && existingSess.remainingSeconds > 0 ? existingSess.remainingSeconds : effectiveMinutes * 60);
+          const sessPayload = {
+            id: existingSess ? existingSess.id : uid('sess'),
+            studentId: me.id,
+            packageId: pkg.id,
+            status: existingSess && existingSess.status === 'Terkunci' ? 'Terkunci' : 'Sedang Ujian',
+            answeredCount: existingSess ? existingSess.answeredCount || 0 : 0,
+            totalQuestions: sanitizedQuestions.length,
+            remainingSeconds: initialRem,
+            violations: existingSess ? Number(existingSess.violations) || 0 : 0,
+            violationLogs: existingSess && Array.isArray(existingSess.violationLogs) ? existingSess.violationLogs : [],
+            updatedAt: new Date().toISOString()
+          };
+          dbObj.sessions = (dbObj.sessions || []).filter(s => !(s.studentId === me.id && s.packageId === pkg.id));
+          dbObj.sessions.push(sessPayload);
+          saveStandaloneDb(dbObj);
+          state = prevState;
+          return {
+            session: sessPayload,
+            questions: sanitizedQuestions,
+            effectiveMinutes,
+            timerMode: isSched ? 'schedule' : 'duration'
+          };
+        }
+
+        if (path === '/api/student/exam/sync' && method === 'POST') {
+          const me = requireLocalStudent();
+          const packageId = String(body.packageId || '').trim();
+          const existingSess = (dbObj.sessions || []).find(s => s.studentId === me.id && s.packageId === packageId);
+          const broadcasts = (dbObj.broadcasts || []).filter(b => b.targetId === 'ALL' || b.targetId === me.id);
+          if (!existingSess) return { resetByAdmin: true, broadcasts };
+          if (existingSess.status === 'Selesai') return { session: existingSess, broadcasts };
+          const maxV = Number(dbObj.settings.maxViolations) || 3;
+          const incV = Math.max(Number(existingSess.violations) || 0, Number(body.violations) || 0);
+          const shouldLock = existingSess.status === 'Terkunci' || Boolean(body.locked) || incV >= maxV;
+          let nextRem = typeof body.remainingSeconds === 'number' ? Math.max(0, body.remainingSeconds) : existingSess.remainingSeconds;
+          const pkg = (dbObj.packages || []).find(p => p.id === packageId);
+          if (pkg && pkg.timerMode === 'schedule') {
+            nextRem = Math.min(nextRem, computeScheduleRemainingSeconds(pkg, Number(me.extraTimePct) || 0));
+          }
+          const updated = Object.assign({}, existingSess, {
+            status: shouldLock ? 'Terkunci' : 'Sedang Ujian',
+            answeredCount: typeof body.answeredCount === 'number' ? body.answeredCount : existingSess.answeredCount,
+            totalQuestions: typeof body.totalQuestions === 'number' ? body.totalQuestions : existingSess.totalQuestions,
+            remainingSeconds: nextRem,
+            violations: incV,
+            violationLogs: Array.isArray(body.violationLogs) ? body.violationLogs : (existingSess.violationLogs || []),
+            updatedAt: new Date().toISOString()
+          });
+          dbObj.sessions = dbObj.sessions.map(s => (s.id === existingSess.id ? updated : s));
+          saveStandaloneDb(dbObj);
+          return { session: updated, broadcasts };
+        }
+
+        if (path === '/api/student/exam/submit' && method === 'POST') {
+          const me = requireLocalStudent();
+          const packageId = String(body.packageId || '').trim();
+          const pkg = (dbObj.packages || []).find(p => p.id === packageId);
+          if (!pkg) throw makeLocalApiError(404, 'PACKAGE_NOT_FOUND', 'Paket tidak ditemukan.');
+          const prevState = state;
+          state = dbObj;
+          const qs = (dbObj.questions || []).filter(q => q.packageId === pkg.id && isQuestionVisibleToStudent(q, me));
+          const answers = body.answers && typeof body.answers === 'object' ? body.answers : {};
+          const { score, breakdown } = computeExamResult(pkg, qs, answers);
+          const submittedAt = new Date().toISOString();
+          const resultRecord = {
+            id: uid('res'),
+            studentId: me.id,
+            packageId: pkg.id,
+            packageTitle: pkg.title,
+            answers,
+            score,
+            breakdown,
+            violations: Number(body.violations) || 0,
+            violationLogs: Array.isArray(body.violationLogs) ? body.violationLogs : [],
+            autoSubmitted: Boolean(body.autoSubmitted),
+            autoReason: String(body.autoReason || ''),
+            submittedAt
+          };
+          dbObj.results = (dbObj.results || []).filter(r => !(r.studentId === me.id && r.packageId === pkg.id));
+          dbObj.results.push(resultRecord);
+          const sessPayload = {
+            id: uid('sess'),
+            studentId: me.id,
+            packageId: pkg.id,
+            status: 'Selesai',
+            answeredCount: breakdown.length,
+            totalQuestions: qs.length,
+            remainingSeconds: Math.max(0, Number(body.remainingSeconds) || 0),
+            violations: resultRecord.violations,
+            violationLogs: resultRecord.violationLogs,
+            updatedAt: submittedAt
+          };
+          dbObj.sessions = (dbObj.sessions || []).filter(s => !(s.studentId === me.id && s.packageId === pkg.id));
+          dbObj.sessions.push(sessPayload);
+          saveStandaloneDb(dbObj);
+          const showKey = isPackageKeyVisible(pkg);
+          state = prevState;
+          return {
+            result: resultRecord,
+            session: sessPayload,
+            showKey,
+            showScore: Boolean(dbObj.settings.showScoreToStudent),
+            reviewQuestions: showKey ? qs : []
+          };
+        }
+
+        throw makeLocalApiError(404, 'NOT_FOUND', `Endpoint tidak ditemukan (${path}).`);
+      }
+
       async function apiFetch(url, options = {}) {
+        if (backendMode === 'standalone') {
+          return await localApiRouter(url, options);
+        }
         const headers = Object.assign({}, options.headers || {});
         if (options.body && !headers['Content-Type']) {
           headers['Content-Type'] = 'application/json';
@@ -865,17 +1730,43 @@
         if (authToken) {
           headers['Authorization'] = `Bearer ${authToken}`;
         }
-        const res = await fetch(url, {
-          ...options,
-          headers
-        });
+        let res;
+        let text = '';
+        try {
+          res = await fetch(resolveApiUrl(url), {
+            ...options,
+            headers
+          });
+          text = await res.text();
+        } catch (netErr) {
+          if (!getRemoteApiBase()) {
+            backendMode = 'standalone';
+            return await localApiRouter(url, options);
+          }
+          throw new Error('Tidak dapat terhubung ke server CBT. Periksa koneksi internet atau URL server.');
+        }
+
         let data = null;
-        const text = await res.text();
+        let isHtmlResponse = false;
         try {
           data = text ? JSON.parse(text) : {};
         } catch {
-          data = { message: text };
+          const trimmed = String(text || '').trim();
+          isHtmlResponse = /^<!doctype|^<html/i.test(trimmed);
+          if (isHtmlResponse) {
+            data = {
+              message: `Host statis mengembalikan HTTP ${res.status} (bukan server API CBT).`
+            };
+          } else {
+            data = { message: text };
+          }
         }
+
+        if ((res.status === 404 || res.status === 405) && isHtmlResponse && !getRemoteApiBase()) {
+          backendMode = 'standalone';
+          return await localApiRouter(url, options);
+        }
+
         if (res.status === 401 && authToken) {
           if (adminSyncTimer) {
             clearTimeout(adminSyncTimer);
@@ -1645,18 +2536,20 @@
         if (adminSyncTimer) {
           clearTimeout(adminSyncTimer);
           adminSyncTimer = null;
+          await pushAdminStateToServer();
         }
         const tokenToRevoke = authToken;
         authToken = null;
         currentUser = null;
         currentUserId = null;
         uiState.pkgPreview = null;
+        uiState.syncStatus = null;
         stopPkgPreviewTimer();
         state = createSeedData();
         renderApp();
         showToast('Anda telah keluar dari sesi.', 'info');
-        if (tokenToRevoke) {
-          fetch('/api/auth/logout', {
+        if (tokenToRevoke && backendMode !== 'standalone') {
+          apiFetch('/api/auth/logout', {
             method: 'POST',
             headers: { Authorization: `Bearer ${tokenToRevoke}` }
           }).catch(() => {});
@@ -1668,6 +2561,13 @@
           renderLogin();
         }
       }
+
+      window.addEventListener('beforeunload', (e) => {
+        if (adminSyncTimer || adminSyncInFlight) {
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      });
 
       // =========================================================================
       // 6. PROCTORING & LIVE SESSION SYNC
@@ -2217,7 +3117,13 @@
 
             <footer class="max-w-7xl w-full mx-auto pt-8 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
               <span>&copy; ${new Date().getFullYear()} ${esc(state.settings.schoolName)} · Tahun Ajaran ${esc(state.settings.academicYear)}</span>
-              <span>Token Ujian Aktif dapat diminta kepada Pengawas Ruang</span>
+              <div class="flex flex-wrap items-center gap-3">
+                <span>Token Ujian Aktif dapat diminta kepada Pengawas Ruang</span>
+                <button type="button" id="login-server-cfg-btn" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/80 hover:bg-white border border-slate-200 text-[11px] font-semibold text-slate-600 hover:text-indigo-700 transition-colors">
+                  <i class="fa-solid ${getRemoteApiBase() ? 'fa-cloud text-emerald-600' : (backendMode === 'standalone' ? 'fa-laptop text-amber-600' : 'fa-server text-indigo-600')}"></i>
+                  <span>${getRemoteApiBase() ? 'Server Pusat Terhubung' : (backendMode === 'standalone' ? 'Mode Mandiri · Hubungkan Server' : 'Server CBT Aktif')}</span>
+                </button>
+              </div>
             </footer>
           </div>
         `;
@@ -2245,6 +3151,9 @@
         if (document.getElementById('setup-admin-btn')) {
           document.getElementById('setup-admin-btn').onclick = openClaimAdminModal;
         }
+        if (document.getElementById('login-server-cfg-btn')) {
+          document.getElementById('login-server-cfg-btn').onclick = openRemoteServerConfigModal;
+        }
         if (document.getElementById('demo-admin-btn')) {
           document.getElementById('demo-admin-btn').onclick = () => {
             if (publicBootstrap.adminSetupRequired) {
@@ -2258,6 +3167,74 @@
             }
           };
         }
+      }
+
+      function openRemoteServerConfigModal() {
+        const curBase = getRemoteApiBase();
+        openModal(`
+          <div class="p-6 border-b border-slate-100 flex items-center justify-between">
+            <div>
+              <div class="text-xs font-bold text-indigo-600">KONEKSI SERVER CBT</div>
+              <h3 class="text-lg font-extrabold text-slate-900">Hubungkan ke Server Backend Pusat</h3>
+            </div>
+            <button type="button" id="close-srv-cfg" class="text-slate-400 hover:text-slate-700"><i class="fa-solid fa-xmark"></i></button>
+          </div>
+          <form id="srv-cfg-form" class="p-6 space-y-4">
+            <p class="text-xs text-slate-600 leading-relaxed">
+              Jika halaman ini di-hosting di <strong>GitHub Pages</strong> atau hosting statis, Anda dapat menjalankannya secara <strong>Mandiri (Offline Browser)</strong> atau menghubungkannya ke URL Server Backend CBT yang aktif.
+            </p>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1.5">URL Server Backend CBT (Opsional)</label>
+              <input id="srv-cfg-url" type="url" value="${esc(curBase)}" placeholder="https://server-cbt-anda.run.app (kosongkan untuk Mode Mandiri)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            </div>
+            <div class="flex flex-wrap justify-between gap-2 pt-2">
+              <button type="button" id="srv-cfg-local-btn" class="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700">Gunakan Mode Mandiri</button>
+              <div class="flex gap-2">
+                <button type="button" id="cancel-srv-cfg" class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 text-slate-700">Batal</button>
+                <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white">Simpan &amp; Uji Koneksi</button>
+              </div>
+            </div>
+          </form>
+        `, 'max-w-lg');
+        document.getElementById('close-srv-cfg').onclick = closeModal;
+        document.getElementById('cancel-srv-cfg').onclick = closeModal;
+        document.getElementById('srv-cfg-local-btn').onclick = async () => {
+          localStorage.removeItem(REMOTE_API_KEY);
+          backendMode = 'auto';
+          await probeBackendHealth();
+          await fetchPublicBootstrap();
+          closeModal();
+          showToast('Beralih ke mode default / mandiri.', 'info');
+          renderLogin();
+        };
+        document.getElementById('srv-cfg-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const val = document.getElementById('srv-cfg-url').value.trim().replace(/\/+$/, '');
+          if (!val) {
+            localStorage.removeItem(REMOTE_API_KEY);
+            backendMode = 'auto';
+            await probeBackendHealth();
+            await fetchPublicBootstrap();
+            closeModal();
+            renderLogin();
+            return;
+          }
+          try {
+            const resp = await fetch(`${val}/api/health`);
+            const data = await resp.json().catch(() => null);
+            if (!resp.ok || !data || !data.ok) {
+              throw new Error('Server tidak merespons API CBT yang valid.');
+            }
+            localStorage.setItem(REMOTE_API_KEY, val);
+            backendMode = 'server';
+            await fetchPublicBootstrap();
+            closeModal();
+            showToast('Berhasil terhubung ke Server Backend CBT!', 'success');
+            renderLogin();
+          } catch (err) {
+            showToast(err.message || 'Gagal terhubung ke URL server tersebut.', 'error');
+          }
+        };
       }
 
       // =========================================================================
@@ -3446,12 +4423,12 @@
                 <div class="p-3.5 rounded-2xl bg-white/10 border border-white/15 backdrop-blur-sm">
                   <div class="flex items-center justify-between text-[11px] font-bold text-indigo-100">
                     <span>PAKET SIAP LUNCUR</span>
-                    <span class="tabular-nums text-white">${readyPkgsCount}/${state.packages.length}</span>
+                    <span id="sidebar-ready-count" class="tabular-nums text-white">${readyPkgsCount}/${state.packages.length}</span>
                   </div>
                   <div class="w-full h-2.5 rounded-full bg-indigo-950/45 overflow-hidden mt-2">
-                    <div class="h-full rounded-full bg-gradient-to-r from-emerald-300 to-emerald-400 progress-fill-3d transition-all duration-500" style="width:${readyPct}%"></div>
+                    <div id="sidebar-ready-bar" class="h-full rounded-full bg-gradient-to-r from-emerald-300 to-emerald-400 progress-fill-3d transition-all duration-500" style="width:${readyPct}%"></div>
                   </div>
-                  <div class="text-[11px] text-indigo-200 mt-1.5">${readyPkgsCount === state.packages.length ? 'Semua paket siap diujikan' : `${state.packages.length - readyPkgsCount} paket masih draft`}</div>
+                  <div id="sidebar-ready-label" class="text-[11px] text-indigo-200 mt-1.5">${readyPkgsCount === state.packages.length ? 'Semua paket siap diujikan' : `${state.packages.length - readyPkgsCount} paket masih draft`}</div>
                 </div>
               </div>
             </aside>
@@ -3537,12 +4514,25 @@
         renderAdminContentOnly();
       }
 
+      function updateAdminSidebarSyncStats() {
+        const readyPkgsCount = state.packages.filter(p => p.launched !== false && state.questions.some(q => q.packageId === p.id)).length;
+        const totalPkgsCount = Math.max(1, state.packages.length);
+        const readyPct = Math.round((readyPkgsCount / totalPkgsCount) * 100);
+        const cntEl = document.getElementById('sidebar-ready-count');
+        const barEl = document.getElementById('sidebar-ready-bar');
+        const lblEl = document.getElementById('sidebar-ready-label');
+        if (cntEl) cntEl.textContent = `${readyPkgsCount}/${state.packages.length}`;
+        if (barEl) barEl.style.width = `${readyPct}%`;
+        if (lblEl) lblEl.textContent = readyPkgsCount === state.packages.length ? 'Semua paket siap diujikan' : `${state.packages.length - readyPkgsCount} paket masih draft`;
+      }
+
       function renderAdminContentOnly() {
         const user = getCurrentUser();
         if (!user || user.role !== 'admin') {
           renderApp();
           return;
         }
+        updateAdminSidebarSyncStats();
         const container = document.getElementById('admin-main-content');
         if (!container) return;
         switch (uiState.adminTab) {
@@ -6676,6 +7666,145 @@
                 Reset Semua Data ke Default
               </button>
             </section>
+
+            <!-- Sinkronisasi Data & Pengaturan (Draft ↔ Deploy) -->
+            <section id="sync-bridge-section" class="lg:col-span-12 bg-white rounded-3xl border border-indigo-200 p-6 sm:p-8 shadow-sm space-y-6">
+              <div class="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                <div class="flex items-start gap-3.5">
+                  <div class="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                    <i class="fa-solid fa-arrows-rotate text-lg"></i>
+                  </div>
+                  <div>
+                    <h3 class="text-lg font-extrabold text-slate-900">Sinkronisasi Data &amp; Pengaturan (Draf &harr; Deploy)</h3>
+                    <p class="text-xs text-slate-600 mt-0.5">
+                      Hubungkan server draf dengan server deploy agar pengaturan sekolah, ikon, akun guru/siswa, paket soal, dan hasil ujian selalu tersinkronisasi.
+                    </p>
+                  </div>
+                </div>
+                <div id="sync-conn-badge" class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-600">
+                  <span class="w-2 h-2 rounded-full bg-slate-400"></span> Memuat status koneksi...
+                </div>
+              </div>
+
+              <!-- Ringkasan Data Server Aktif -->
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Akun Siswa</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.users.filter(u => u.role === 'student').length}</div>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Guru / Admin</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.users.filter(u => u.role === 'admin').length}</div>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Paket Soal</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.packages.length} <span class="text-xs font-semibold text-emerald-600">(${state.packages.filter(p => p.launched !== false && state.questions.some(q => q.packageId === p.id)).length} siap)</span></div>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Butir Soal</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.questions.length}</div>
+                </div>
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <div class="text-[11px] font-semibold text-slate-500">Nilai Masuk</div>
+                  <div class="text-lg font-extrabold text-slate-900 tabular-nums mt-0.5">${state.results.length}</div>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Koneksi Langsung Antar-Server -->
+                <div class="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
+                  <div>
+                    <h4 class="text-sm font-extrabold text-slate-900">1. Koneksi Langsung Server (Draf &harr; Deploy)</h4>
+                    <p class="text-[11px] text-slate-500 mt-0.5">Masukkan URL aplikasi yang sudah di-deploy dan akun adminnya untuk sinkronisasi otomatis atau 1-klik.</p>
+                  </div>
+
+                  <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">URL Server Tujuan (Deploy / Draf)</label>
+                    <input id="sync-target-url" type="url" value="${esc((uiState.syncStatus && uiState.syncStatus.targetUrl) || '')}" placeholder="https://ais-pre-...run.app" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white" />
+                  </div>
+
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label class="block text-xs font-bold text-slate-700 mb-1">Username Admin Tujuan</label>
+                      <input id="sync-remote-user" type="text" value="${esc((uiState.syncStatus && uiState.syncStatus.remoteUsername) || 'admin')}" placeholder="admin" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white" />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-slate-700 mb-1">Kata Sandi Admin Tujuan</label>
+                      <input id="sync-remote-pass" type="password" placeholder="Masukkan sandi admin tujuan..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white" />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label class="block text-xs font-bold text-slate-700 mb-1">Mode Sinkronisasi</label>
+                    <select id="sync-mode-select" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white font-semibold text-slate-800">
+                      <option value="config_and_data_keep_results" ${(!uiState.syncStatus || uiState.syncStatus.mode === 'config_and_data_keep_results') ? 'selected' : ''}>Sinkronkan Pengaturan, Akun, Paket &amp; Soal (Pertahankan Nilai Ujian)</option>
+                      <option value="full_overwrite" ${uiState.syncStatus && uiState.syncStatus.mode === 'full_overwrite' ? 'selected' : ''}>Samakan Penuh (Timpa Seluruh Data Target)</option>
+                      <option value="merge_results_only" ${uiState.syncStatus && uiState.syncStatus.mode === 'merge_results_only' ? 'selected' : ''}>Gabungkan Nilai &amp; Sesi Ujian Saja</option>
+                    </select>
+                  </div>
+
+                  <label class="flex items-center justify-between gap-3 p-3 rounded-xl bg-white border border-slate-200 cursor-pointer">
+                    <div>
+                      <div class="text-xs font-bold text-slate-800">Auto-Sync saat Admin Menyimpan Perubahan</div>
+                      <div class="text-[11px] text-slate-500">Otomatis kirim pembaruan draf ke server deploy yang terhubung</div>
+                    </div>
+                    <input id="sync-auto-toggle" type="checkbox" class="w-4 h-4 accent-indigo-600 rounded" ${uiState.syncStatus && uiState.syncStatus.autoSync ? 'checked' : ''} />
+                  </label>
+
+                  <div id="sync-last-msg" class="text-[11px] text-slate-600 min-h-[16px]">
+                    ${uiState.syncStatus && uiState.syncStatus.lastSyncMessage ? esc(uiState.syncStatus.lastSyncMessage) : 'Belum ada riwayat sinkronisasi server.'}
+                  </div>
+
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" id="sync-connect-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white">
+                      <i class="fa-solid fa-link mr-1"></i> Hubungkan Server
+                    </button>
+                    <button type="button" id="sync-push-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white">
+                      <i class="fa-solid fa-cloud-arrow-up mr-1"></i> Kirim ke Tujuan (Push)
+                    </button>
+                    <button type="button" id="sync-pull-btn" class="px-4 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white">
+                      <i class="fa-solid fa-cloud-arrow-down mr-1"></i> Tarik dari Tujuan (Pull)
+                    </button>
+                    <button type="button" id="sync-disconnect-btn" class="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-700 text-slate-600 ${uiState.syncStatus && uiState.syncStatus.connected ? '' : 'hidden'}">
+                      Putuskan
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Ekspor & Impor Snapshot (.json) -->
+                <div class="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4 flex flex-col justify-between">
+                  <div class="space-y-4">
+                    <div>
+                      <h4 class="text-sm font-extrabold text-slate-900">2. Ekspor &amp; Impor Snapshot Lengkap (.json)</h4>
+                      <p class="text-[11px] text-slate-500 mt-0.5">
+                        Gunakan cara ini jika server draf dan deploy berjalan terisolasi atau tidak dapat saling akses langsung.
+                      </p>
+                    </div>
+
+                    <div class="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
+                      <div class="text-xs font-bold text-slate-800">Langkah A — Unduh Data &amp; Pengaturan Server Ini</div>
+                      <p class="text-[11px] text-slate-500">Mencakup pengaturan sekolah, logo/favicon, akun guru &amp; siswa, paket, soal, sesi, dan nilai ujian.</p>
+                      <button type="button" id="sync-download-snapshot-btn" class="w-full py-2.5 px-4 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white">
+                        <i class="fa-solid fa-download mr-1.5"></i> Unduh Snapshot Lengkap (.json)
+                      </button>
+                    </div>
+
+                    <div class="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
+                      <div class="text-xs font-bold text-slate-800">Langkah B — Terapkan Snapshot ke Server Ini</div>
+                      <select id="sync-file-mode" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-slate-50 font-semibold text-slate-800">
+                        <option value="config_and_data_keep_results">Sinkronkan Pengaturan, Akun, Paket &amp; Soal (Pertahankan Nilai)</option>
+                        <option value="full_overwrite">Timpa Penuh (Samakan Persis dengan File Snapshot)</option>
+                        <option value="merge_results_only">Gabungkan Nilai &amp; Sesi Ujian Saja</option>
+                      </select>
+                      <label class="block w-full cursor-pointer text-center py-2.5 px-4 rounded-xl text-xs font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors">
+                        <i class="fa-solid fa-upload mr-1.5"></i> Unggah &amp; Terapkan Snapshot (.json)
+                        <input id="sync-upload-snapshot-input" type="file" accept=".json,application/json" class="hidden" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
         `;
 
@@ -6777,6 +7906,198 @@
               }
             }
           });
+        };
+
+        function applySyncStatusToDom(st) {
+          if (!st) return;
+          uiState.syncStatus = st;
+          const badge = document.getElementById('sync-conn-badge');
+          const discBtn = document.getElementById('sync-disconnect-btn');
+          const msgEl = document.getElementById('sync-last-msg');
+          const urlInp = document.getElementById('sync-target-url');
+          const userInp = document.getElementById('sync-remote-user');
+          const modeSel = document.getElementById('sync-mode-select');
+          const autoChk = document.getElementById('sync-auto-toggle');
+          if (urlInp && !urlInp.value && st.targetUrl) urlInp.value = st.targetUrl;
+          if (userInp && st.remoteUsername) userInp.value = st.remoteUsername;
+          if (modeSel && st.mode) modeSel.value = st.mode;
+          if (autoChk) autoChk.checked = Boolean(st.autoSync);
+          if (discBtn) discBtn.classList.toggle('hidden', !st.connected);
+          if (badge) {
+            if (st.connected) {
+              badge.className = 'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200';
+              badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span> Terhubung (${esc(st.remoteUsername || 'admin')})`;
+            } else {
+              badge.className = 'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-600 border border-slate-200';
+              badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-slate-400"></span> Belum Terhubung`;
+            }
+          }
+          if (msgEl) {
+            const timeTxt = st.lastSyncAt ? ` (${formatDateTime(st.lastSyncAt)})` : '';
+            msgEl.textContent = (st.lastSyncMessage || 'Belum ada riwayat sinkronisasi server.') + timeTxt;
+            msgEl.className = st.lastSyncStatus === 'error'
+              ? 'text-[11px] font-semibold text-rose-600 min-h-[16px]'
+              : 'text-[11px] text-slate-600 min-h-[16px]';
+          }
+        }
+
+        apiFetch('/api/admin/sync/status')
+          .then(applySyncStatusToDom)
+          .catch(() => {
+            const badge = document.getElementById('sync-conn-badge');
+            if (badge) badge.textContent = 'Status sinkronisasi lokal';
+          });
+
+        const saveSyncPreferences = async () => {
+          try {
+            const resp = await apiFetch('/api/admin/sync/preferences', {
+              method: 'PATCH',
+              body: JSON.stringify({
+                targetUrl: document.getElementById('sync-target-url').value.trim(),
+                mode: document.getElementById('sync-mode-select').value,
+                autoSync: document.getElementById('sync-auto-toggle').checked
+              })
+            });
+            if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+          } catch (err) {
+            showToast(err.message || 'Gagal menyimpan preferensi sinkronisasi.', 'error');
+          }
+        };
+
+        document.getElementById('sync-mode-select').onchange = saveSyncPreferences;
+        document.getElementById('sync-auto-toggle').onchange = saveSyncPreferences;
+
+        document.getElementById('sync-connect-btn').onclick = async () => {
+          const targetUrl = document.getElementById('sync-target-url').value.trim();
+          const username = document.getElementById('sync-remote-user').value.trim();
+          const password = document.getElementById('sync-remote-pass').value;
+          const mode = document.getElementById('sync-mode-select').value;
+          const autoSync = document.getElementById('sync-auto-toggle').checked;
+          if (!targetUrl || !username || !password) {
+            showToast('Isi URL server tujuan, username admin, dan kata sandi admin tujuan.', 'warning');
+            return;
+          }
+          try {
+            const resp = await apiFetch('/api/admin/sync/connect', {
+              method: 'POST',
+              body: JSON.stringify({ targetUrl, username, password, mode, autoSync })
+            });
+            document.getElementById('sync-remote-pass').value = '';
+            if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+            showToast('Server tujuan berhasil dihubungkan!', 'success');
+          } catch (err) {
+            showToast(err.message || 'Gagal menghubungkan ke server tujuan.', 'error', 6000);
+          }
+        };
+
+        document.getElementById('sync-push-btn').onclick = async () => {
+          try {
+            if (adminSyncTimer) { clearTimeout(adminSyncTimer); adminSyncTimer = null; await pushAdminStateToServer(); }
+            const mode = document.getElementById('sync-mode-select').value;
+            const resp = await apiFetch('/api/admin/sync/push', {
+              method: 'POST',
+              body: JSON.stringify({ mode })
+            });
+            if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+            showToast('Data & pengaturan berhasil dikirim ke server tujuan!', 'success');
+          } catch (err) {
+            showToast(err.message || 'Gagal mengirim data ke server tujuan.', 'error', 6000);
+          }
+        };
+
+        document.getElementById('sync-pull-btn').onclick = () => {
+          const mode = document.getElementById('sync-mode-select').value;
+          showConfirmModal({
+            title: 'Tarik Data dari Server Tujuan?',
+            message: 'Data dari server tujuan akan disinkronkan ke server ini sesuai mode sinkronisasi yang dipilih.',
+            confirmLabel: 'Ya, Tarik & Sinkronkan',
+            confirmTone: 'primary',
+            onConfirm: async () => {
+              try {
+                const resp = await apiFetch('/api/admin/sync/pull', {
+                  method: 'POST',
+                  body: JSON.stringify({ mode })
+                });
+                if (resp && resp.state) state = resp.state;
+                if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+                applyBrandingAndFavicon();
+                showToast('Data & pengaturan berhasil ditarik dari server tujuan!', 'success');
+                renderAdminPanel();
+              } catch (err) {
+                showToast(err.message || 'Gagal menarik data dari server tujuan.', 'error', 6000);
+              }
+            }
+          });
+        };
+
+        document.getElementById('sync-disconnect-btn').onclick = async () => {
+          try {
+            const resp = await apiFetch('/api/admin/sync/disconnect', { method: 'POST' });
+            if (resp && resp.syncStatus) applySyncStatusToDom(resp.syncStatus);
+            showToast('Koneksi server tujuan diputus.', 'info');
+          } catch (err) {
+            showToast(err.message || 'Gagal memutus koneksi.', 'error');
+          }
+        };
+
+        document.getElementById('sync-download-snapshot-btn').onclick = async () => {
+          try {
+            if (adminSyncTimer) { clearTimeout(adminSyncTimer); adminSyncTimer = null; await pushAdminStateToServer(); }
+            const snapshot = await apiFetch('/api/admin/sync/snapshot');
+            const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const dateTag = new Date().toISOString().slice(0, 10);
+            a.href = url;
+            a.download = `cbt-snapshot-${dateTag}.json`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+            showToast('File snapshot lengkap (.json) berhasil diunduh.', 'success');
+          } catch (err) {
+            showToast(err.message || 'Gagal mengunduh snapshot.', 'error');
+          }
+        };
+
+        document.getElementById('sync-upload-snapshot-input').onchange = (e) => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            try {
+              const snapshot = JSON.parse(String(reader.result || '{}'));
+              const mode = document.getElementById('sync-file-mode').value;
+              const pkgCount = Array.isArray(snapshot.packages) ? snapshot.packages.length : 0;
+              const qCount = Array.isArray(snapshot.questions) ? snapshot.questions.length : 0;
+              const usrCount = Array.isArray(snapshot.users) ? snapshot.users.length : 0;
+              showConfirmModal({
+                title: 'Terapkan File Snapshot ke Server Ini?',
+                message: `File berisi ${usrCount} akun, ${pkgCount} paket, dan ${qCount} soal. Terapkan ke server ini sekarang?`,
+                confirmLabel: 'Ya, Terapkan Snapshot',
+                confirmTone: 'primary',
+                onConfirm: async () => {
+                  try {
+                    const resp = await apiFetch('/api/admin/sync/import', {
+                      method: 'POST',
+                      body: JSON.stringify({ snapshot, mode })
+                    });
+                    if (resp && resp.state) state = resp.state;
+                    if (resp && resp.syncStatus) uiState.syncStatus = resp.syncStatus;
+                    applyBrandingAndFavicon();
+                    showToast('Snapshot berhasil diterapkan dan disinkronkan!', 'success');
+                    renderAdminPanel();
+                  } catch (err) {
+                    showToast(err.message || 'Gagal menerapkan snapshot.', 'error');
+                  }
+                }
+              });
+            } catch {
+              showToast('File JSON snapshot tidak valid atau rusak.', 'error');
+            }
+            e.target.value = '';
+          };
+          reader.readAsText(file);
         };
       }
 
@@ -9271,6 +10592,7 @@
 
       (async function initApp() {
         applyBrandingAndFavicon();
+        await probeBackendHealth();
         await fetchPublicBootstrap();
         startLiveSyncPolling();
         renderApp();

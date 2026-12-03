@@ -95,6 +95,18 @@ db.exec(`
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS sync_config (
+    id TEXT PRIMARY KEY,
+    target_url TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'config_and_data_keep_results',
+    auto_sync INTEGER NOT NULL DEFAULT 0,
+    remote_token TEXT NOT NULL DEFAULT '',
+    remote_username TEXT NOT NULL DEFAULT '',
+    last_sync_at TEXT NOT NULL DEFAULT '',
+    last_sync_status TEXT NOT NULL DEFAULT '',
+    last_sync_message TEXT NOT NULL DEFAULT ''
+  );
 `);
 
 export interface DbUserRow {
@@ -346,6 +358,11 @@ export function ensureSeeded(): void {
     );
     qs.forEach((q, idx) => insQ.run(q.id, q.packageId, JSON.stringify(q), idx));
   }
+
+  // Keep primary coordinator category aligned with UI role preset
+  db.prepare(
+    "UPDATE users SET category = 'Koordinator CBT' WHERE id = 'adm_1' AND category = 'Admin' AND class_name = 'Koordinator CBT'"
+  ).run();
 }
 
 export function resolveUniqueUsername(desired: string, excludeUserId?: string): string {
@@ -674,6 +691,270 @@ export function syncAdminFullState(payload: any, currentAdminId: string): void {
     db.exec('ROLLBACK;');
     throw err;
   }
+}
+
+export type SyncImportMode =
+  | 'config_and_data_keep_results'
+  | 'full_overwrite'
+  | 'merge_results_only';
+
+export interface SyncConfigRecord {
+  targetUrl: string;
+  mode: SyncImportMode;
+  autoSync: boolean;
+  remoteToken: string;
+  remoteUsername: string;
+  lastSyncAt: string;
+  lastSyncStatus: string;
+  lastSyncMessage: string;
+}
+
+export function getSyncConfig(): SyncConfigRecord {
+  const row = db.prepare('SELECT * FROM sync_config WHERE id = ?').get('default') as
+    | {
+        target_url: string;
+        mode: string;
+        auto_sync: number;
+        remote_token: string;
+        remote_username: string;
+        last_sync_at: string;
+        last_sync_status: string;
+        last_sync_message: string;
+      }
+    | undefined;
+  const rawMode = row?.mode || 'config_and_data_keep_results';
+  const mode: SyncImportMode =
+    rawMode === 'full_overwrite' || rawMode === 'merge_results_only'
+      ? rawMode
+      : 'config_and_data_keep_results';
+  return {
+    targetUrl: row?.target_url || '',
+    mode,
+    autoSync: Boolean(row?.auto_sync),
+    remoteToken: row?.remote_token || '',
+    remoteUsername: row?.remote_username || '',
+    lastSyncAt: row?.last_sync_at || '',
+    lastSyncStatus: row?.last_sync_status || '',
+    lastSyncMessage: row?.last_sync_message || ''
+  };
+}
+
+export function saveSyncConfig(patch: Partial<SyncConfigRecord>): SyncConfigRecord {
+  const cur = getSyncConfig();
+  const next: SyncConfigRecord = {
+    targetUrl: patch.targetUrl !== undefined ? patch.targetUrl : cur.targetUrl,
+    mode: patch.mode !== undefined ? patch.mode : cur.mode,
+    autoSync: patch.autoSync !== undefined ? patch.autoSync : cur.autoSync,
+    remoteToken: patch.remoteToken !== undefined ? patch.remoteToken : cur.remoteToken,
+    remoteUsername: patch.remoteUsername !== undefined ? patch.remoteUsername : cur.remoteUsername,
+    lastSyncAt: patch.lastSyncAt !== undefined ? patch.lastSyncAt : cur.lastSyncAt,
+    lastSyncStatus: patch.lastSyncStatus !== undefined ? patch.lastSyncStatus : cur.lastSyncStatus,
+    lastSyncMessage: patch.lastSyncMessage !== undefined ? patch.lastSyncMessage : cur.lastSyncMessage
+  };
+  db.prepare(`
+    INSERT INTO sync_config (
+      id, target_url, mode, auto_sync, remote_token, remote_username,
+      last_sync_at, last_sync_status, last_sync_message
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      target_url = excluded.target_url,
+      mode = excluded.mode,
+      auto_sync = excluded.auto_sync,
+      remote_token = excluded.remote_token,
+      remote_username = excluded.remote_username,
+      last_sync_at = excluded.last_sync_at,
+      last_sync_status = excluded.last_sync_status,
+      last_sync_message = excluded.last_sync_message
+  `).run(
+    'default',
+    next.targetUrl,
+    next.mode,
+    next.autoSync ? 1 : 0,
+    next.remoteToken,
+    next.remoteUsername,
+    next.lastSyncAt,
+    next.lastSyncStatus,
+    next.lastSyncMessage
+  );
+  return next;
+}
+
+export function getPublicSyncStatus() {
+  const cfg = getSyncConfig();
+  const users = getAllUserRows();
+  const packages = getAllPackages();
+  const questions = getAllQuestions();
+  const results = getAllResults();
+  const sessions = getAllSessions();
+  const broadcasts = getAllBroadcasts();
+  const readyPackages = packages.filter(
+    (p) => p.launched !== false && questions.some((q) => q.packageId === p.id)
+  ).length;
+  return {
+    targetUrl: cfg.targetUrl,
+    mode: cfg.mode,
+    autoSync: cfg.autoSync,
+    connected: Boolean(cfg.remoteToken && cfg.targetUrl),
+    remoteUsername: cfg.remoteUsername,
+    lastSyncAt: cfg.lastSyncAt,
+    lastSyncStatus: cfg.lastSyncStatus,
+    lastSyncMessage: cfg.lastSyncMessage,
+    summary: {
+      students: users.filter((u) => u.role === 'student').length,
+      admins: users.filter((u) => u.role === 'admin').length,
+      packages: packages.length,
+      readyPackages,
+      draftPackages: Math.max(0, packages.length - readyPackages),
+      questions: questions.length,
+      results: results.length,
+      sessions: sessions.length,
+      broadcasts: broadcasts.length
+    }
+  };
+}
+
+export function buildSyncSnapshot() {
+  const full = getFullAdminState();
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    ...full
+  };
+}
+
+export function applySyncSnapshot(
+  snapshot: any,
+  mode: SyncImportMode,
+  currentAdminId: string
+): { appliedMode: SyncImportMode; summary: ReturnType<typeof getPublicSyncStatus>['summary'] } {
+  if (!snapshot || typeof snapshot !== 'object') {
+    throw new Error('Format snapshot sinkronisasi tidak valid.');
+  }
+
+  const incomingResults = Array.isArray(snapshot.results) ? snapshot.results : [];
+  const incomingSessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+
+  if (mode === 'full_overwrite') {
+    syncAdminFullState(snapshot, currentAdminId);
+    return { appliedMode: mode, summary: getPublicSyncStatus().summary };
+  }
+
+  if (mode === 'merge_results_only') {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existingResults = getAllResults();
+      const resultByPair = new Map<string, any>();
+      existingResults.forEach((r) => {
+        const key = `${r.studentId || ''}::${r.packageId || ''}`;
+        resultByPair.set(key, r);
+      });
+      const upsertRes = db.prepare(
+        `INSERT INTO results (id, student_id, package_id, data_json, submitted_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, submitted_at = excluded.submitted_at`
+      );
+      incomingResults.forEach((r: any) => {
+        if (!r || !r.id) return;
+        const key = `${r.studentId || ''}::${r.packageId || ''}`;
+        const prev = resultByPair.get(key);
+        if (!prev || new Date(r.submittedAt || 0).getTime() >= new Date(prev.submittedAt || 0).getTime()) {
+          const targetId = prev ? prev.id : String(r.id);
+          const mergedRec = { ...r, id: targetId };
+          upsertRes.run(
+            targetId,
+            String(mergedRec.studentId || ''),
+            String(mergedRec.packageId || ''),
+            JSON.stringify(mergedRec),
+            String(mergedRec.submittedAt || new Date().toISOString())
+          );
+        }
+      });
+
+      const existingSessions = getAllSessions();
+      const sessByPair = new Map<string, any>();
+      existingSessions.forEach((s) => {
+        const key = `${s.studentId || ''}::${s.packageId || ''}`;
+        sessByPair.set(key, s);
+      });
+      const upsertSess = db.prepare(
+        `INSERT INTO sessions (id, student_id, package_id, data_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
+      );
+      incomingSessions.forEach((s: any) => {
+        if (!s || !s.id) return;
+        const key = `${s.studentId || ''}::${s.packageId || ''}`;
+        const prev = sessByPair.get(key);
+        if (!prev || new Date(s.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
+          const targetId = prev ? prev.id : String(s.id);
+          const mergedSess = { ...s, id: targetId };
+          upsertSess.run(
+            targetId,
+            String(mergedSess.studentId || ''),
+            String(mergedSess.packageId || ''),
+            JSON.stringify(mergedSess),
+            String(mergedSess.updatedAt || new Date().toISOString())
+          );
+        }
+      });
+
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+    return { appliedMode: mode, summary: getPublicSyncStatus().summary };
+  }
+
+  // Default: config_and_data_keep_results
+  const existingResults = getAllResults();
+  const mergedResultMap = new Map<string, any>();
+  existingResults.forEach((r) => {
+    const key = `${r.studentId || ''}::${r.packageId || ''}`;
+    mergedResultMap.set(key, r);
+  });
+  incomingResults.forEach((r: any) => {
+    if (!r || !r.id) return;
+    const key = `${r.studentId || ''}::${r.packageId || ''}`;
+    const prev = mergedResultMap.get(key);
+    if (!prev) {
+      mergedResultMap.set(key, r);
+    } else if (new Date(r.submittedAt || 0).getTime() > new Date(prev.submittedAt || 0).getTime()) {
+      mergedResultMap.set(key, { ...r, id: prev.id });
+    }
+  });
+
+  const existingSessions = getAllSessions();
+  const mergedSessionMap = new Map<string, any>();
+  existingSessions.forEach((s) => {
+    const key = `${s.studentId || ''}::${s.packageId || ''}`;
+    mergedSessionMap.set(key, s);
+  });
+  incomingSessions.forEach((s: any) => {
+    if (!s || !s.id) return;
+    const key = `${s.studentId || ''}::${s.packageId || ''}`;
+    const prev = mergedSessionMap.get(key);
+    if (!prev) {
+      mergedSessionMap.set(key, s);
+    } else if (new Date(s.updatedAt || 0).getTime() > new Date(prev.updatedAt || 0).getTime()) {
+      mergedSessionMap.set(key, { ...s, id: prev.id });
+    }
+  });
+
+  syncAdminFullState(
+    {
+      settings: snapshot.settings,
+      users: snapshot.users,
+      packages: snapshot.packages,
+      questions: snapshot.questions,
+      broadcasts: snapshot.broadcasts,
+      results: Array.from(mergedResultMap.values()),
+      sessions: Array.from(mergedSessionMap.values())
+    },
+    currentAdminId
+  );
+
+  return { appliedMode: 'config_and_data_keep_results', summary: getPublicSyncStatus().summary };
 }
 
 export function activateStudentsToNisNisn(studentIds?: string[]): {

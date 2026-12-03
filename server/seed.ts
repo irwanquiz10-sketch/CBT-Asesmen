@@ -73,7 +73,7 @@ export function createSeedUsers(): SeedUser[] {
       nis: '-',
       nisn: '-',
       className: 'Koordinator CBT',
-      category: 'Admin',
+      category: 'Koordinator CBT',
       extraTimePct: 0,
       assignedPackages: []
     },
@@ -194,6 +194,7 @@ export function createSeedPackages() {
       description: 'Mengukur penalaran literasi membaca teks informasi/sastra dan numerasi terapan berbasis konteks kehidupan sehari-hari.',
       tokenMode: 'global',
       customToken: 'AKM101',
+      timerMode: 'duration',
       startTime: '06:00',
       endTime: '23:59',
       launched: true
@@ -206,6 +207,7 @@ export function createSeedPackages() {
       description: 'Evaluasi penguasaan konsep HOTS Fisika, Biologi, Kimia, dan Matematika Peminatan IPA.',
       tokenMode: 'global',
       customToken: 'SAI202',
+      timerMode: 'duration',
       startTime: '06:00',
       endTime: '23:59',
       launched: true
@@ -218,6 +220,7 @@ export function createSeedPackages() {
       description: 'Asesmen penalaran Ekonomi, Sosiologi, Geografi, dan Sejarah Indonesia berbasis studi kasus.',
       tokenMode: 'global',
       customToken: 'SOS303',
+      timerMode: 'duration',
       startTime: '06:00',
       endTime: '23:59',
       launched: true
@@ -230,6 +233,7 @@ export function createSeedPackages() {
       description: 'Paket penguatan esensial numerasi dasar, literasi paragraf, logika himpunan, dan manajemen finansial.',
       tokenMode: 'global',
       customToken: 'REM404',
+      timerMode: 'duration',
       startTime: '06:00',
       endTime: '23:59',
       launched: true
